@@ -1,0 +1,34 @@
+{
+	"name": "zendesk-oauth",
+	"version": "1.0.0",
+	"description": "Cognigy extension for Zendesk Support, Help Center, Talk and Chat with OAuth client credentials authentication. Based on the Cognigy Zendesk extension 4.5.0.",
+	"main": "build/module.js",
+	"scripts": {
+		"transpile": "tsc -p .",
+		"lint": "tslint -c tslint.json src/**/*.ts",
+		"smoke": "node scripts/smoke.js",
+		"zip": "tar cfz zendesk-oauth.tar.gz build/* package.json package-lock.json README.md icon.png",
+		"build": "npm run transpile && npm run lint && npm run smoke && npm run zip"
+	},
+	"keywords": [
+		"cognigy",
+		"extension",
+		"zendesk",
+		"oauth",
+		"support",
+		"help center",
+		"talk",
+		"live chat"
+	],
+	"author": "PAteam",
+	"license": "MIT",
+	"dependencies": {
+		"@cognigy/extension-tools": "0.17.0",
+		"axios": "^1.7.9"
+	},
+	"devDependencies": {
+		"@types/node": "^18.19.0",
+		"tslint": "^6.1.3",
+		"typescript": "^4.9.5"
+	}
+}
