@@ -21,14 +21,15 @@ Every Zendesk API node has an **Authentication** setting. Pick one, then pick th
 | **subdomain** | The part before `.zendesk.com`, e.g. `acme` for `acme.zendesk.com`. A full URL like `https://acme.zendesk.com` is also accepted. |
 | **clientId** | The OAuth client's **Identifier** (the text identifier, not the numeric ID). |
 | **clientSecret** | The OAuth client's secret. |
-| **scopes** | Optional. Space-separated scopes to request. Defaults to `read write`. |
+| **scopes** | Space-separated scopes to request, e.g. `read write`. Cognigy requires a value in every connection field; commas are also accepted. |
 
 Set it up in Zendesk:
 
-1. In Zendesk **Admin Center**, go to **Apps and integrations > APIs** and add an OAuth client.
+1. In Zendesk **Admin Center**, go to **Apps and integrations > APIs > OAuth clients** and add a client. Use **OAuth clients**, not **External OAuth clients**, which is for tokens issued by another identity provider.
 2. Set **Client kind** to **Confidential**. The client credentials grant only works with confidential clients.
-3. Optionally restrict **Allowed scopes**. Tokens can't request more than these.
-4. Save and copy the secret (it is shown once) and the **Identifier** into the Cognigy connection.
+3. Leave **Redirect URLs** empty. The client credentials grant doesn't use them.
+4. Optionally restrict **Allowed scopes**. Tokens can't request more than these. Empty allows every scope.
+5. Save. Zendesk then generates the **Secret** and shows it in full only once. Copy it and the **Identifier** into the Cognigy connection. You can generate a new secret later on the client's edit page.
 
 How tokens are handled:
 
@@ -36,7 +37,7 @@ How tokens are handled:
 - Tokens are cached in memory per subdomain, client and scope set, and renewed 60 seconds before `expires_in`. If Zendesk returns no expiry, a token is reused for at most 30 minutes.
 - If Zendesk rejects a cached token with `401`, the extension fetches a new token and retries the request once.
 
-API calls made with a client credentials token act as a Zendesk user, so ticket authorship and permissions follow that user. Check which user that is in your account before going live.
+Tokens from the client credentials grant act on behalf of the **admin who created the OAuth client**. Tickets created by the bot are authored by that admin, and the nodes have that admin's permissions. To use a dedicated user, create the OAuth client while signed in as a service account with the right role.
 
 ### Suggested scopes
 
@@ -45,7 +46,7 @@ API calls made with a client credentials token act as a Zendesk user, so ticket 
 | Get Ticket | `tickets:read` |
 | Create Ticket, Update Ticket | `tickets:read tickets:write` |
 | Search Articles, Get Categories | `hc:read` |
-| Get Phone Numbers, Request Callback | `read write` (no Talk-specific scope verified yet) |
+| Get Phone Numbers, Request Callback | `read write` (Get Phone Numbers tested live with this; no narrower Talk scope tested) |
 
 Use `read write` if a node returns `403` and you're unsure which scope it needs.
 
@@ -98,6 +99,21 @@ Each node stores its result in Input or Context under the configured key. On fai
 - Ticket IDs, phone number IDs and brand IDs are validated as whole numbers. Subdomains are validated so requests can only go to `*.zendesk.com`.
 - All requests have a 10-second timeout. GET requests send no-cache headers.
 - Updated to `@cognigy/extension-tools` 0.17, axios 1.x and TypeScript 4.9.
+
+## Live test status
+
+Version 1.0.0 was tested in a Cognigy flow against a live Zendesk account (November 2026), using **OAuth (client credentials)** with scopes `read write`:
+
+| Node | Result |
+|---|---|
+| Get Categories | Passed |
+| Create Ticket | Passed |
+| Get Ticket | Passed: On Found for an existing ticket, On Not Found for a non-existent ID |
+| Get Phone Numbers | Passed |
+| Search Articles, Update Ticket, Request Callback | Not tested live; covered by the smoke test only |
+| Check Agent Availability, Start Live Chat | Not tested; unchanged from the original apart from error handling |
+
+The OAuth (access token) and API token methods were covered by the smoke test only.
 
 ## Development
 
