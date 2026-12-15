@@ -3,5 +3,6 @@ node_modules/
 build/
 *.tar.gz
 *-source*.zip
+*-bundle.zip
 npm-debug.log*
 .security-reports/

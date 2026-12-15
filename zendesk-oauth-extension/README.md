@@ -117,13 +117,21 @@ The OAuth (access token) and API token methods were covered by the smoke test on
 
 ## Development
 
+Use Node.js 22.14 or newer in the 22 LTS line to build the upload artifact.
+
 ```bash
-npm install
+npm ci
 npm run build   # transpile, lint, smoke test, create zendesk-oauth.tar.gz
 ```
 
 `npm run smoke` runs `scripts/smoke.js`, which loads the built module and replays the nodes against a mocked Zendesk API.
 
 ## Version Log
+
+### Unreleased
+
+- Replaced TSLint with ESLint to remove vulnerable build dependencies. The extension API is unchanged.
+
+### Previous releases
 
 - **1.0.0**: First release, based on Cognigy Zendesk extension 4.5.0.

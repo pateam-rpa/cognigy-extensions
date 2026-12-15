@@ -6,6 +6,10 @@ The extension uses the Stonly Public API `/api/v3` with HTTP Basic Auth. The use
 
 ## Version Log
 
+### Unreleased
+
+- Replaced TSLint with ESLint to remove vulnerable build dependencies. The extension API is unchanged.
+
 ### 0.1.0 - 2026-08-20
 
 - Initial release: `listGuidesInFolder` and `exportGuide` nodes with a `Stonly API Key` connection.
@@ -87,14 +91,14 @@ Errors are stored instead of thrown:
 
 ## Build
 
-Install dependencies and build the upload artifact:
+Use Node.js 22.14 or newer in the 22 LTS line to build the upload artifact.
 
 ```bash
-npm install
+npm ci
 npm run build
 ```
 
-The build runs TypeScript transpilation, TSLint, smoke tests, and creates `stonly-guide.tar.gz`.
+The build runs TypeScript transpilation, ESLint, smoke tests, and creates `stonly-guide.tar.gz`.
 
 The tarball contains the compiled extension, package files, README, and `icon.png`.
 

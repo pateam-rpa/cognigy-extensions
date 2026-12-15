@@ -6,6 +6,11 @@ The extension uses the Zoho Desk REST API `/api/v1` with Zoho's Self Client OAut
 
 ## Version Log
 
+### 0.4.1 - 2026-12-15
+
+- Updated Axios and its redirect handling dependency. Replaced TSLint with ESLint for development.
+- The Self Client helper now saves the refresh token to a new private file. Supply the client secret and grant code through environment variables and pass `--output-file`.
+
 ### 0.4.0 - 2026-07-02
 
 - Added `zohoDeskKnowledgeConnector` for importing published Zoho Desk help-center articles into Cognigy Knowledge.
@@ -107,25 +112,28 @@ Use Zoho's Self Client option for backend/app-to-app Desk access:
 
 The grant code is short-lived and one-time use. The refresh token is the value Cognigy needs for ongoing server-to-server calls.
 
-From this repository, you can exchange the Self Client code with:
+Run the helper from the Zoho Desk package directory. Supply the following environment variables from a secure local credential manager. Keep secrets and grant codes out of shell history and process arguments.
+
+- `ZOHO_CLIENT_ID` and `ZOHO_CLIENT_SECRET` identify your Self Client.
+- `ZOHO_SELF_CLIENT_CODE` holds the one-time grant code.
+- Set `ZOHO_DATA_CENTER` to the account region. It defaults to `com`.
+
+Choose a new file in a private local directory outside the checkout and any synced or shared folders. On Linux and macOS, restrict the directory to your user before running the helper.
 
 ```bash
-node scripts/zoho-exchange-self-client-code.js \
-  --clientId "1000..." \
-  --clientSecret "..." \
-  --dataCenter "com" \
-  --code "1000..."
+mkdir -m 700 "$HOME/.zoho-private"
+node scripts/zoho-exchange-self-client-code.js --output-file "$HOME/.zoho-private/desk-refresh.txt"
 ```
 
-You can also use environment variables:
+In PowerShell, use a private directory on a local NTFS volume.
 
-```bash
-ZOHO_CLIENT_ID="1000..." \
-ZOHO_CLIENT_SECRET="..." \
-ZOHO_DATA_CENTER="com" \
-ZOHO_SELF_CLIENT_CODE="1000..." \
-node scripts/zoho-exchange-self-client-code.js
+```powershell
+$privateDir = Join-Path $env:LOCALAPPDATA "ZohoPrivate"
+New-Item -ItemType Directory -Path $privateDir -Force | Out-Null
+node scripts/zoho-exchange-self-client-code.js --output-file (Join-Path $privateDir "desk-refresh.txt")
 ```
+
+The helper reserves the new file before exchanging the code and never overwrites an existing file. It writes only the refresh token as plain text with user-only permissions. Transfer it privately to the Cognigy connection, remove the temporary file, and clear the credential variables. If the exchange fails after Zoho receives the request, generate a fresh grant code.
 
 Supported data centers:
 
@@ -330,14 +338,14 @@ If the second key is missing in Cognigy, check these runtime conditions in the f
 
 ## Build
 
-Install dependencies and build the upload artifact:
+Use Node.js 22.14 or newer in the 22 LTS line to build the upload artifact.
 
 ```bash
-npm install
+npm ci
 npm run build
 ```
 
-The build runs TypeScript transpilation, TSLint, smoke tests, and creates `zoho-desk.tar.gz`.
+The build runs TypeScript transpilation, ESLint, smoke tests and offline OAuth helper tests, then creates `zoho-desk.tar.gz`.
 
 The tarball contains the compiled extension, package files, README, and `icon.png`.
 

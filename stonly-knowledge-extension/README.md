@@ -8,6 +8,10 @@ The extension uses the Stonly Public API `/api/v3` with HTTP Basic Auth. The use
 
 ## Version Log
 
+### Unreleased
+
+- Replaced TSLint with ESLint to remove vulnerable build dependencies. The extension API is unchanged.
+
 ### 0.6.1 - 2026-08-21
 
 - The 2000-char text limit fix (0.6.0) did not cover every case: guide `P4bQVDHt8O` (161 steps) still failed, this time with a modest 1114-char chunk text but a 3294-char `outgoingChoices` metadata field - a step branching into dozens of choices produced metadata large enough to be rejected on its own, independent of chunk text size. `outgoingChoices`, `incomingChoices`, and `relatedGuideIds` metadata fields are now capped at 2000 characters (dropping trailing entries until the serialized JSON fits) rather than left unbounded; a `*Truncated: true` flag is added to the chunk's metadata whenever this happens, so it's visible which chunks lost some branch/reference detail.
@@ -144,14 +148,14 @@ Each guide becomes one Knowledge Source named `<prefix> [folder <folderId>]: <fo
 
 ## Build
 
-Install dependencies and build the upload artifact:
+Use Node.js 22.14 or newer in the 22 LTS line to build the upload artifact.
 
 ```bash
-npm install
+npm ci
 npm run build
 ```
 
-The build runs TypeScript transpilation, TSLint, smoke tests, and creates `stonly-knowledge-v<version>.tar.gz`.
+The build runs TypeScript transpilation, ESLint, smoke tests, and creates `stonly-knowledge-v<version>.tar.gz`.
 
 The tarball contains the compiled extension, package files, README, and `icon.png`.
 

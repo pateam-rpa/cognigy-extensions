@@ -68,7 +68,7 @@ npm run build
 The build command runs:
 
 ```text
-transpile -> lint -> smoke -> zip
+transpile -> lint -> smoke -> test -> zip
 ```
 
 The smoke check loads `build/module.js` and verifies the connection, registered nodes, Knowledge Connector registration, connector descriptor shape, selected field behavior, data-center normalization, mocked article import behavior, and scoped stale cleanup.
@@ -94,17 +94,11 @@ Supported data centers are implemented in `src/lib/zohoDeskClient.ts`:
 com, eu, in, com.au, jp, ca, sa, uk
 ```
 
-To exchange a Self Client grant code during manual setup:
+For manual setup, follow [Self Client Setup](README.md#self-client-setup). Supply `ZOHO_CLIENT_ID`, `ZOHO_CLIENT_SECRET`, `ZOHO_SELF_CLIENT_CODE`, and the account's `ZOHO_DATA_CENTER` through the environment. The helper also accepts `--clientId` and `--dataCenter` overrides. It rejects secret and grant-code arguments.
 
-```bash
-ZOHO_CLIENT_ID="<zoho-self-client-id>" \
-ZOHO_CLIENT_SECRET="<zoho-self-client-secret>" \
-ZOHO_DATA_CENTER="eu" \
-ZOHO_SELF_CLIENT_CODE="<one-time-grant-code>" \
-node scripts/zoho-exchange-self-client-code.js
-```
+Provide `--output-file` with an unused absolute path in a private local directory outside the checkout. The helper creates the file exclusively with mode `0600` on POSIX. On Windows it restricts access to the current account using `whoami.exe` and `icacls.exe` before contacting Zoho. Permission errors stop the exchange. Responses and caught errors stay out of the console. After transferring the refresh token privately, remove the plaintext file and clear the credential variables.
 
-Store only the returned refresh token in the Cognigy connection. The grant code is short-lived and one-time use.
+Run `node --test scripts/zoho-exchange.test.cjs` for offline checks with a mocked OAuth client and disposable files.
 
 The runtime also contains normalization support for `orgId`, `accountsBaseUrl`, `apiBaseUrl`, and `requestTimeoutMs`, but those are not exposed in the current public connection schema. Treat them as implementation compatibility hooks unless the connection schema is deliberately expanded.
 

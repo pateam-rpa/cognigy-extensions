@@ -1256,6 +1256,48 @@ const assertUploadValidation = async () => {
 	}, /Base64 Content must be valid base64/);
 };
 
+const assertMultipartUpload = async () => {
+	const requests = [];
+	const writes = [];
+	const attachment = { id: "attachment-1" };
+
+	await withAxiosAdapter(async config => {
+		requests.push(config);
+		return tokenOr(config, () => ({ config, data: attachment, headers: {}, status: 200, statusText: "OK" }));
+	}, async () => {
+		await uploadTicketAttachmentNode.function({
+			cognigy: { input: {}, api: { addToInput: (...args) => writes.push(args) } },
+			config: {
+				connection: knowledgeConnection,
+				storeLocation: "input",
+				inputKey: "zohoDesk.attachment",
+				ticketId: "ticket-1",
+				sourceType: "base64",
+				base64Content: "aGVsbG8=",
+				fileName: "example.txt",
+				mimeType: "text/plain",
+				isPublic: "false"
+			}
+		});
+	});
+
+	assert.deepStrictEqual(requests.map(request => [request.method, request.url]), [
+		["post", "https://accounts.zoho.eu/oauth/v2/token"],
+		["post", "https://desk.zoho.eu/api/v1/tickets/ticket-1/attachments"]
+	]);
+	const upload = requests[1];
+	assert.strictEqual(readHeader(upload.headers, "Authorization"), "Zoho-oauthtoken access-token");
+	assert.strictEqual(readHeader(upload.headers, "orgId"), knowledgeConnection.orgId);
+	assert.strictEqual(upload.params.isPublic, false);
+	const boundary = upload.data.getBoundary();
+	assert.strictEqual(readHeader(upload.headers, "Content-Type"), `multipart/form-data; boundary=${boundary}`);
+	const body = upload.data.getBuffer().toString("utf8");
+	assert(body.startsWith(`--${boundary}\r\n`));
+	assert(body.includes('name="file"; filename="example.txt"'));
+	assert(body.includes(`Content-Type: text/plain\r\n\r\nhello\r\n--${boundary}--`));
+	assert.deepStrictEqual(writes, [["zohoDesk.attachment", attachment]]);
+};
+
 const runAsyncSmoke = async () => {
 	assertKnowledgeValidationAndTextHelpers();
 	await assertKnowledgeScopeNameResolution();
@@ -1271,6 +1313,7 @@ const runAsyncSmoke = async () => {
 	await assertListTicketCommentsFiltersSortsAndLimits();
 	await assertListTicketCommentsZeroLimitReturnsAll();
 	await assertUploadValidation();
+	await assertMultipartUpload();
 };
 
 runAsyncSmoke()

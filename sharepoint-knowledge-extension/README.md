@@ -6,6 +6,11 @@ The connector uses Microsoft Graph application permissions with the OAuth 2.0 cl
 
 ## Version Log
 
+### 0.1.10 - 2026-12-15
+
+- Updated Axios and its redirect handling dependency. Replaced TSLint with ESLint for development.
+- Use the current build in place of the old 0.1.7 bundle, which contains outdated dependencies.
+
 ### 0.1.9 - 2026-06-26
 
 - Replaced organization-specific SharePoint Teams path examples with generic placeholder values.
@@ -191,14 +196,14 @@ Office documents and PDFs are skipped in this version. Add conversion or extract
 
 ## Build
 
-Install dependencies and build the upload artifact:
+Use Node.js 22.14 or newer in the 22 LTS line to build the upload artifact.
 
 ```bash
-npm install
+npm ci
 npm run build
 ```
 
-The build runs TypeScript transpilation, TSLint, a smoke check, and creates:
+The build runs TypeScript transpilation, ESLint, a smoke check, and creates:
 
 ```text
 sharepoint-knowledge-v<version>.tar.gz

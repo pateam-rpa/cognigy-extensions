@@ -7,7 +7,7 @@ export const parseJsonObject = (value: unknown, fieldName: string): Record<strin
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(value);
-		} catch (error) {
+		} catch {
 			throw new Error(`${fieldName} must be valid JSON.`);
 		}
 
@@ -30,7 +30,7 @@ export const parseJsonArray = (value: unknown, fieldName: string): unknown[] => 
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(value);
-		} catch (error) {
+		} catch {
 			throw new Error(`${fieldName} must be valid JSON.`);
 		}
 

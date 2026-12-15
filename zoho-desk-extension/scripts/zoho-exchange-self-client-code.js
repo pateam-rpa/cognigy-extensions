@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 
-const axios = require("axios");
+const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
 
 const DATA_CENTER_URLS = {
 	com: "https://accounts.zoho.com",
@@ -15,25 +17,18 @@ const DATA_CENTER_URLS = {
 const REQUEST_TIMEOUT_MS = 10000;
 
 const parseArgs = (args) => {
-	const result = {};
+	const result = Object.create(null);
 
 	for (let index = 0; index < args.length; index += 1) {
-		const arg = args[index];
-
-		if (!arg.startsWith("--")) {
-			continue;
+		const match = /^--(clientId|dataCenter|output-file)(?:=(.*))?$/.exec(args[index]);
+		if (!match || match[1] in result) {
+			throw new Error("Invalid option.");
 		}
-
-		const withoutPrefix = arg.slice(2);
-		const equalsIndex = withoutPrefix.indexOf("=");
-
-		if (equalsIndex >= 0) {
-			result[withoutPrefix.slice(0, equalsIndex)] = withoutPrefix.slice(equalsIndex + 1);
-			continue;
+		const value = match[2] ?? args[++index];
+		if (!value || value.startsWith("--") || !value.trim()) {
+			throw new Error("Missing option value.");
 		}
-
-		result[withoutPrefix] = args[index + 1];
-		index += 1;
+		result[match[1]] = value;
 	}
 
 	return result;
@@ -50,56 +45,126 @@ const requiredValue = (value, name) => {
 const normalizeDataCenter = (value) => {
 	const dataCenter = (value || "com").trim().toLowerCase();
 
-	if (!DATA_CENTER_URLS[dataCenter]) {
+	if (!Object.hasOwn(DATA_CENTER_URLS, dataCenter)) {
 		throw new Error(`dataCenter must be one of: ${Object.keys(DATA_CENTER_URLS).join(", ")}.`);
 	}
 
 	return dataCenter;
 };
 
-const main = async () => {
-	const args = parseArgs(process.argv.slice(2));
-	const clientId = requiredValue(args.clientId || process.env.ZOHO_CLIENT_ID, "clientId");
-	const clientSecret = requiredValue(args.clientSecret || process.env.ZOHO_CLIENT_SECRET, "clientSecret");
-	const code = requiredValue(args.code || process.env.ZOHO_SELF_CLIENT_CODE || process.env.ZOHO_CODE, "code");
-	const dataCenter = normalizeDataCenter(args.dataCenter || process.env.ZOHO_DATA_CENTER);
-	const tokenUrl = `${DATA_CENTER_URLS[dataCenter]}/oauth/v2/token`;
-	const body = new URLSearchParams();
-
-	body.append("client_id", clientId);
-	body.append("client_secret", clientSecret);
-	body.append("grant_type", "authorization_code");
-	body.append("code", code);
-
-	const response = await axios.post(tokenUrl, body.toString(), {
-		headers: {
-			Accept: "application/json",
-			"Content-Type": "application/x-www-form-urlencoded"
-		},
-		timeout: REQUEST_TIMEOUT_MS
+// Windows ignores the POSIX mode. Restrict the new, empty file before exchanging a code.
+const restrictWindowsFile = (file) => {
+	const system = path.join(process.env.SystemRoot, "System32");
+	const run = (command, args) => execFileSync(path.join(system, command), args, {
+		encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
+		env: { SystemRoot: process.env.SystemRoot }
 	});
-
-	console.log(JSON.stringify({
-		dataCenter,
-		tokenUrl,
-		access_token: response.data.access_token,
-		refresh_token: response.data.refresh_token,
-		api_domain: response.data.api_domain,
-		token_type: response.data.token_type,
-		expires_in: response.data.expires_in
-	}, null, 2));
+	const identity = run("whoami.exe", ["/user", "/fo", "csv", "/nh"]);
+	const sid = /"(S-1-\d+(?:-\d+)+)"\s*$/i.exec(identity);
+	if (!sid) {
+		throw new Error("Cannot determine file owner.");
+	}
+	run("icacls.exe", [file, "/inheritance:r", "/grant:r", "*" + sid[1] + ":F"]);
 };
 
-main().catch((error) => {
-	const details = error.response && error.response.data ? error.response.data : error.message;
+const outputPath = (requested) => {
+	if (!path.isAbsolute(requested) || /[\x00-\x1f]/.test(requested)) {
+		throw new Error("Provide an absolute file path.");
+	}
+	const name = path.basename(requested);
+	if (process.platform === "win32" && (
+		!/^[a-z]:[\\/]/i.test(requested) || requested.slice(2).includes(":") ||
+		/[<>?"*|]|[. ]$/.test(name) || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(name)
+	)) {
+		throw new Error("Invalid local file name.");
+	}
+	const directory = fs.realpathSync(path.dirname(requested));
+	const packageDir = fs.realpathSync(path.resolve(__dirname, ".."));
+	const parent = path.dirname(packageDir);
+	const root = fs.existsSync(path.join(parent, ".git")) ? parent : packageDir;
+	const relative = path.relative(root, directory);
+	if (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep)) {
+		throw new Error("Choose a directory outside this checkout.");
+	}
+	if (process.platform !== "win32") {
+		const stat = fs.statSync(directory);
+		if (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0) {
+			throw new Error("A private directory is required.");
+		}
+	}
+	return path.join(directory, name);
+};
 
-	console.error("Failed to exchange Zoho Self Client code.");
-	console.error(typeof details === "string" ? details : JSON.stringify(details, null, 2));
-	console.error("");
-	console.error("Usage:");
-	console.error("  node scripts/zoho-exchange-self-client-code.js --clientId <id> --clientSecret <secret> --dataCenter <com|eu|in|com.au|jp|ca|sa|uk> --code <grant-code>");
-	console.error("");
-	console.error("Environment alternatives:");
-	console.error("  ZOHO_CLIENT_ID, ZOHO_CLIENT_SECRET, ZOHO_DATA_CENTER, ZOHO_SELF_CLIENT_CODE");
-	process.exitCode = 1;
-});
+const usage = "Set ZOHO_CLIENT_ID, ZOHO_CLIENT_SECRET, ZOHO_SELF_CLIENT_CODE and optionally ZOHO_DATA_CENTER. " +
+	"Run node scripts/zoho-exchange-self-client-code.js --output-file <absolute-private-file>.";
+
+// No user input, OAuth response or caught error is ever interpolated into CLI messages.
+const main = async (argv, env, logger = console, http) => {
+	let file;
+	let fd;
+	let failure = usage;
+	try {
+		const args = parseArgs(argv);
+		const dataCenter = normalizeDataCenter(args.dataCenter || env.ZOHO_DATA_CENTER);
+		const body = new URLSearchParams({
+			client_id: requiredValue(args.clientId || env.ZOHO_CLIENT_ID, "clientId"),
+			client_secret: requiredValue(env.ZOHO_CLIENT_SECRET, "clientSecret"),
+			grant_type: "authorization_code",
+			code: requiredValue(env.ZOHO_SELF_CLIENT_CODE || env.ZOHO_CODE, "code")
+		});
+		if (!args["output-file"]) {
+			throw new Error("Missing destination.");
+		}
+
+		failure = "Cannot create a new private file. Choose an unused absolute path in a private directory outside the checkout.";
+		file = outputPath(args["output-file"]);
+		fd = fs.openSync(file, "wx", 0o600);
+		if (process.platform === "win32") {
+			restrictWindowsFile(file);
+		}
+
+		failure = "Zoho exchange failed. Check the data center, credentials and grant code. A new code may be required.";
+		const axios = http || require("axios");
+		const response = await axios.post(DATA_CENTER_URLS[dataCenter] + "/oauth/v2/token", body.toString(), {
+			headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
+			timeout: REQUEST_TIMEOUT_MS,
+			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+			maxRedirects: 0,
+			maxContentLength: 65536,
+			proxy: false
+		});
+		const token = response.data?.refresh_token;
+		if (response.status !== 200 || response.data?.error || typeof token !== "string" || !/^[!-~]+$/.test(token)) {
+			throw new Error("Missing refresh token.");
+		}
+
+		failure = "Could not save the refresh token. Check the destination and request a new grant code.";
+		fs.writeFileSync(fd, token, "utf8");
+		fs.fsyncSync(fd);
+		fs.closeSync(fd);
+		fd = undefined;
+		logger.log("Refresh token saved to the requested private file.");
+		return 0;
+	} catch {
+		if (fd !== undefined) {
+			try {
+				fs.closeSync(fd);
+			} catch {
+				// Continue with cleanup, even after a failed write or close.
+			}
+			try {
+				fs.unlinkSync(file);
+			} catch {
+				logger.error("Remove the incomplete output file from your private directory.");
+			}
+		}
+		logger.error(failure);
+		return 1;
+	}
+};
+
+if (require.main === module) {
+	main(process.argv.slice(2), process.env).then(status => { process.exitCode = status; });
+}
+
+module.exports = { main };

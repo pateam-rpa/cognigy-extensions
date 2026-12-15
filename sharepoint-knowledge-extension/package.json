@@ -1,14 +1,14 @@
 {
   "name": "sharepoint-knowledge",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "Cognigy knowledge connector extension for SharePoint document libraries.",
   "main": "build/module.js",
   "scripts": {
     "transpile": "tsc -p .",
-    "lint": "tslint -c tslint.json src/**/*.ts",
+    "lint": "eslint src",
     "smoke": "node scripts/smoke.js",
     "zip": "tar cfz sharepoint-knowledge-v${npm_package_version}.tar.gz build/* package.json package-lock.json README.md icon.png",
-    "zip:source": "rm -f sharepoint-knowledge-source-v${npm_package_version}.zip && zip -r sharepoint-knowledge-source-v${npm_package_version}.zip README.md DEVELOPMENT.md icon.png package.json package-lock.json scripts src tsconfig.json tslint.json",
+    "zip:source": "rm -f sharepoint-knowledge-source-v${npm_package_version}.zip && zip -r sharepoint-knowledge-source-v${npm_package_version}.zip README.md DEVELOPMENT.md icon.png package.json package-lock.json scripts src tsconfig.json eslint.config.cjs",
     "build": "npm run transpile && npm run lint && npm run smoke && npm run zip"
   },
   "keywords": [
@@ -22,11 +22,12 @@
   "license": "MIT",
   "dependencies": {
     "@cognigy/extension-tools": "0.17.0",
-    "axios": "^1.7.9"
+    "axios": "^1.22.0"
   },
   "devDependencies": {
     "@types/node": "^18.19.0",
-    "tslint": "^6.1.3",
-    "typescript": "^4.9.5"
+    "eslint": "^10.17.0",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.76.0"
   }
 }
