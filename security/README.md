@@ -6,10 +6,14 @@ Run the repeatable local scan from the workspace root:
 ./scripts/security-scan.sh
 ```
 
-The script scans both Cognigy extension packages:
+The script scans all Cognigy extension packages:
 
 - `zoho-desk-extension`
 - `sharepoint-knowledge-extension`
+- `stonly-extension`
+- `stonly-knowledge-extension`
+- `topdesk-extension`
+- `zendesk-oauth-extension`
 
 It writes reports to `.security-reports/`, which is ignored by git. Override that location with:
 

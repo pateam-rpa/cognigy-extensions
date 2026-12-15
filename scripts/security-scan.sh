@@ -8,6 +8,10 @@ REPORT_DIR="${SECURITY_REPORT_DIR:-$ROOT/.security-reports}"
 PACKAGES=(
 	"zoho-desk-extension"
 	"sharepoint-knowledge-extension"
+	"stonly-extension"
+	"stonly-knowledge-extension"
+	"topdesk-extension"
+	"zendesk-oauth-extension"
 )
 
 failures=()
