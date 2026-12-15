@@ -1,10 +1,11 @@
 import { createNodeDescriptor, INodeFunctionBaseParams } from "@cognigy/extension-tools";
 import { fiqlAnd, fiqlBoolean, fiqlEquals, fiqlGreaterOrEqual } from "../../lib/fiql";
 import { booleanSelectField, connectionField, lockedMiniNodeConstraints, miniNodeAppearance, selectField, setChildNode, textField, TOPDESK_COLOR } from "../../lib/nodeFields";
-import { storageFields, storageSection, storeResult } from "../../lib/storage";
-import { serializeTopdeskError, TAS_API, topdeskRequestWithStatus } from "../../lib/topdeskClient";
+import { prepareResult, storageFields, storageSection, storeResult, validateStorage } from "../../lib/storage";
+import { createDeadline, serializeTopdeskError, TAS_API, topdeskRequestWithStatus } from "../../lib/topdeskClient";
 import { IStorageConfig, ITopdeskConnection } from "../../lib/types";
 import { integerInRange, optionalText } from "../../lib/validation";
+import { incidentProjection, projectIncident } from "./projection";
 import { asList, timeoutField } from "./shared";
 
 interface ISearchIncidentsConfig extends IStorageConfig {
@@ -111,35 +112,43 @@ export const searchIncidentsNode = createNodeDescriptor({
 		]
 	},
 	function: async ({ cognigy, config, childConfigs }: ISearchIncidentsParams) => {
-		const { api } = cognigy;
+		validateStorage(cognigy, config);
+		let branch: string;
+		let result: unknown;
 
 		try {
 			const query = buildIncidentQuery(config);
+			const fields = optionalText(config.fields);
+			const projection = incidentProjection(fields, true);
 			const response = await topdeskRequestWithStatus<unknown>(config.connection, {
 				method: "GET",
 				path: `${TAS_API}/incidents`,
+				deadline: createDeadline(),
 				params: {
 					query,
+					...(optionalText(config.status) === "partial" ? { all: true } : {}),
 					sort: optionalText(config.sort),
 					pageSize: integerInRange(config.pageSize, "Page Size", 10, 1, 100),
 					pageStart: integerInRange(config.pageStart, "Page Start", 0, 0, 100000),
-					fields: optionalText(config.fields)
+					fields
 				},
 				timeoutMs: config.timeoutMs
 			});
-			const incidents = asList(response.data);
+			const incidents = asList(response.data, response.status).map(item => projectIncident(item, projection));
 
-			setChildNode(api, childConfigs, incidents.length > 0 ? "onFoundIncidents" : "onNotFoundIncidents");
-			storeResult(cognigy, config, {
+			result = prepareResult({
 				incidents,
 				count: incidents.length,
 				hasMore: response.status === 206,
 				query: query || null
 			});
+			branch = incidents.length > 0 ? "onFoundIncidents" : "onNotFoundIncidents";
 		} catch (error) {
-			setChildNode(api, childConfigs, "onErrorIncidents");
-			storeResult(cognigy, config, serializeTopdeskError(error));
+			branch = "onErrorIncidents";
+			result = prepareResult(serializeTopdeskError(error));
 		}
+		setChildNode(cognigy.api, childConfigs, branch);
+		storeResult(cognigy, config, result);
 	}
 });
 

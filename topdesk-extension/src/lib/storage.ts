@@ -61,42 +61,81 @@ export const storageSection = {
 	]
 };
 
-const getStorageKey = (config: IStorageConfig): string => config.inputKey || config.contextKey || "topdesk";
+const MAX_BYTES = 60 * 1024;
+const RESERVED = new Set(["__proto__", "prototype", "constructor"]);
+const record = (value: unknown): value is Record<string, unknown> =>
+	!!value && typeof value === "object" && !Array.isArray(value);
+const own = (value: object, key: string): boolean => Object.prototype.hasOwnProperty.call(value, key);
 
-const setDottedPath = (target: any, key: string, value: unknown): void => {
-	if (!target || typeof target !== "object") {
-		return;
+/** Check encoded bytes, including JSON escaping. Never silently truncate a read. */
+export const prepareResult = (value: unknown, write = false, status?: number): any => {
+	const encoded = JSON.stringify(value);
+	if (encoded === undefined) {
+		throw new Error("Missing TOPdesk result.");
+	}
+	if (Buffer.byteLength(encoded, "utf8") <= MAX_BYTES) {
+		return value;
+	}
+	if (!write || !record(value) || value.dryRun || value.error) {
+		throw new Error("TOPdesk result exceeds 60 KiB. Reduce the page size or request fewer fields.");
 	}
 
-	const segments = key.split(".").map(segment => segment.trim()).filter(Boolean);
-
-	if (segments.length === 0) {
-		return;
-	}
-
-	const lastSegment = segments.pop() as string;
-	let cursor = target;
-
-	for (const segment of segments) {
-		if (!cursor[segment] || typeof cursor[segment] !== "object" || Array.isArray(cursor[segment])) {
-			cursor[segment] = {};
+	const receipt: Record<string, unknown> = { compact: true, statusCode: status };
+	for (const key of ["id", "number", "statusCode", "created", "sent", "callerFallbackUsed", "dryRun"]) {
+		const item = value[key];
+		if (typeof item === "boolean" || typeof item === "number" || (typeof item === "string" && item.length <= 256)) {
+			receipt[key] = item;
 		}
+	}
+	return receipt;
+};
 
+const storageTarget = (cognigy: any, config: IStorageConfig) => {
+	const context = config.storeLocation === "context";
+	const key = (context ? config.contextKey : config.inputKey)?.trim() || "topdesk";
+	const segments = key.split(".").map(segment => segment.trim());
+	if (segments.some(segment => !segment || RESERVED.has(segment) || /[\[\]\u0000-\u001f]/.test(segment)) ||
+		Buffer.byteLength(key) > 1024 || segments.length > 32) {
+		throw new Error("Invalid TOPdesk storage path.");
+	}
+	const target = context ? cognigy.context : cognigy.input;
+	if (!record(target)) {
+		throw new Error("TOPdesk storage target is unavailable.");
+	}
+	let cursor = target;
+	for (const segment of segments.slice(0, -1)) {
+		if (!own(cursor, segment)) {
+			break;
+		}
+		if (!record(cursor[segment])) {
+			throw new Error("TOPdesk storage path conflicts with an existing value.");
+		}
 		cursor = cursor[segment];
 	}
+	return { target, context, segments, key: segments.join(".") };
+};
 
-	cursor[lastSegment] = value;
+/** Check the path before dispatching an operation with external side effects. */
+export const validateStorage = (cognigy: any, config: IStorageConfig): void => {
+	storageTarget(cognigy, config);
 };
 
 export const storeResult = (cognigy: any, config: IStorageConfig, value: unknown): void => {
-	const storageKey = getStorageKey(config);
-
-	if (config.storeLocation === "context") {
-		setDottedPath(cognigy.context, storageKey, value);
-		cognigy.api.addToContext(storageKey, value, "simple");
-		return;
+	const { target, context, segments, key } = storageTarget(cognigy, config);
+	const result = prepareResult(value);
+	if (context) {
+		cognigy.api.addToContext(key, result, "simple");
+	} else {
+		cognigy.api.addToInput(key, result);
 	}
-
-	setDottedPath(cognigy.input, storageKey, value);
-	cognigy.api.addToInput(storageKey, value);
+	// Keep the same-turn view in sync even if the SDK defers persistence.
+	let cursor = target;
+	const last = segments.pop() as string;
+	for (const segment of segments) {
+		if (!own(cursor, segment)) {
+			cursor[segment] = {};
+		}
+		cursor = cursor[segment] as Record<string, unknown>;
+	}
+	cursor[last] = result;
 };

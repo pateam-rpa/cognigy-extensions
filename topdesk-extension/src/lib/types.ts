@@ -2,6 +2,8 @@ export interface ITopdeskConnection {
 	host: string;
 	username: string;
 	applicationToken: string;
+	allowedDownloadOrigins?: string;
+	allowedWebhookPaths?: string;
 	requestTimeoutMs?: string | number;
 }
 

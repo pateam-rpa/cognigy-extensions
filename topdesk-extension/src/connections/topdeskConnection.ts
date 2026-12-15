@@ -12,6 +12,12 @@ export const topdeskConnection: IConnectionSchema = {
 		},
 		{
 			fieldName: "applicationToken"
+		},
+		{
+			fieldName: "allowedDownloadOrigins"
+		},
+		{
+			fieldName: "allowedWebhookPaths"
 		}
 	]
 };

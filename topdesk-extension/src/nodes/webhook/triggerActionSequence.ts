@@ -1,17 +1,15 @@
+import { approvedDestinations } from "../../lib/destinations";
 import { parseJsonObject } from "../../lib/json";
 import { createTopdeskRequestNode, ITopdeskNodeConfig } from "../../lib/nodeFactory";
 import { textField } from "../../lib/nodeFields";
 import { requiredText } from "../../lib/validation";
 
-/**
- * Only a path on the connection's own TOPdesk host is allowed, so the request (and its
- * credentials) can never be sent to another host.
- */
+/** A TOPdesk webhook consists of the fixed route and a single URL-safe identifier. */
 export const validateWebhookPath = (value: unknown): string => {
 	const path = requiredText(value, "Webhook Path");
 
-	if (!path.startsWith("/") || path.startsWith("//") || /\\|\.\.|%2e|[\s#]|:\/\//i.test(path)) {
-		throw new Error("Webhook Path must be a path on the TOPdesk host, for example /services/action-v1/api/webhooks/my-sequence.");
+	if (!/^\/services\/action-v1\/api\/webhooks\/(?!\.{1,2}$)[a-zA-Z0-9._~-]+$/.test(path)) {
+		throw new Error("Webhook Path must be a TOPdesk webhook route, for example /services/action-v1/api/webhooks/my-sequence.");
 	}
 
 	return path;
@@ -23,7 +21,7 @@ export const triggerActionSequenceNode = createTopdeskRequestNode({
 	summary: "Posts a JSON body to a TOPdesk action sequence webhook on the connection's host.",
 	defaultStorageKey: "topdesk.actionSequence",
 	fields: [
-		textField("webhookPath", "Webhook Path", "Path of the action sequence webhook on the TOPdesk host.", true, "/services/action-v1/api/webhooks/"),
+		textField("webhookPath", "Webhook Path", "Exact webhook path approved in the TOPdesk connection.", true, "/services/action-v1/api/webhooks/"),
 		{
 			key: "body",
 			label: { default: "Body" },
@@ -33,11 +31,23 @@ export const triggerActionSequenceNode = createTopdeskRequestNode({
 		},
 		textField("timeoutMs", "Timeout (ms)", "Per request, 1000 to 15000.", false, "8000")
 	],
-	buildRequest: (config: ITopdeskNodeConfig) => ({
-		method: "POST",
-		path: validateWebhookPath(config.webhookPath),
-		data: parseJsonObject(config.body, "Body"),
-		timeoutMs: config.timeoutMs
-	}),
-	transformResult: (result: unknown) => ({ sent: true, response: result })
+	buildRequest: (config: ITopdeskNodeConfig) => {
+		const path = validateWebhookPath(config.webhookPath);
+		if (!approvedDestinations(config.connection.allowedWebhookPaths).includes(path)) {
+			throw new Error("Webhook Path is not approved by the TOPdesk connection.");
+		}
+
+		return {
+			method: "POST",
+			path,
+			data: parseJsonObject(config.body, "Body"),
+			timeoutMs: config.timeoutMs
+		};
+	},
+	transformResult: (result: unknown, _config: ITopdeskNodeConfig, status: number) => {
+		if (![200, 202, 204].includes(status) || (result != null && typeof result !== "object")) {
+			throw new Error("Unexpected TOPdesk webhook response. Verify the action before retrying.");
+		}
+		return { sent: true, response: result };
+	}
 });

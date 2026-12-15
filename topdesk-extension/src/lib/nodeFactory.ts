@@ -1,11 +1,12 @@
 import { createNodeDescriptor, INodeFunctionBaseParams } from "@cognigy/extension-tools";
 import { connectionField, TOPDESK_COLOR } from "./nodeFields";
-import { storageFields, storageSection, storeResult } from "./storage";
+import { prepareResult, storageFields, storageSection, storeResult, validateStorage } from "./storage";
 import { IStorageConfig, ITopdeskConnection } from "./types";
-import { ITopdeskRequestOptions, serializeTopdeskError, topdeskRequest } from "./topdeskClient";
+import { createDeadline, ITopdeskRequestOptions, serializeTopdeskError, topdeskRequestWithStatus } from "./topdeskClient";
 
 export interface ITopdeskNodeConfig extends IStorageConfig {
 	connection: ITopdeskConnection;
+	deadline: number;
 	[key: string]: unknown;
 }
 
@@ -22,7 +23,7 @@ interface ITopdeskRequestNodeDefinition {
 	sections?: any[];
 	form?: any[];
 	buildRequest: (config: ITopdeskNodeConfig) => ITopdeskRequestOptions | Promise<ITopdeskRequestOptions>;
-	transformResult?: (result: unknown, config: ITopdeskNodeConfig) => unknown;
+	transformResult?: (result: unknown, config: ITopdeskNodeConfig, status: number) => unknown;
 }
 
 const formFromFields = (fields: any[]): any[] => fields.map((field: any) => ({
@@ -62,14 +63,28 @@ export const createTopdeskRequestNode = (definition: ITopdeskRequestNodeDefiniti
 			color: TOPDESK_COLOR
 		},
 		function: async ({ cognigy, config }: ITopdeskRequestNodeParams) => {
+			validateStorage(cognigy, config);
+			const runtime = { ...config, deadline: createDeadline() };
+			let value: unknown;
+			let writeDispatched = false;
 			try {
-				const request = await definition.buildRequest(config);
-				const result = await topdeskRequest(config.connection, request);
-
-				storeResult(cognigy, config, definition.transformResult ? definition.transformResult(result, config) : result);
+				const request = await definition.buildRequest(runtime);
+				const write = String(request.method).toUpperCase() !== "GET";
+				const { data, status } = await topdeskRequestWithStatus(config.connection, {
+					...request,
+					deadline: runtime.deadline,
+					onDispatch: () => { writeDispatched = write; }
+				});
+				const result = definition.transformResult ? definition.transformResult(data, runtime, status) : data;
+				value = prepareResult(result, write, status);
 			} catch (error) {
-				storeResult(cognigy, config, serializeTopdeskError(error));
+				const failure = serializeTopdeskError(error);
+				const status = Number(failure.error.status);
+				value = writeDispatched && (!status || status < 400 || status >= 500 || status === 408)
+					? { ...failure, unconfirmed: true }
+					: failure;
 			}
+			storeResult(cognigy, config, value);
 		}
 	});
 };

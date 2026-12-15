@@ -2,17 +2,15 @@ import { createTopdeskRequestNode, ITopdeskNodeConfig } from "../../lib/nodeFact
 import { booleanSelectField, textField } from "../../lib/nodeFields";
 import { TAS_API } from "../../lib/topdeskClient";
 import { integerInRange, optionalText } from "../../lib/validation";
+import { isNonemptyString, isRecord } from "../incidents/shared";
 
 const timeoutField = textField("timeoutMs", "Timeout (ms)", "Per request, 1000 to 15000.", false, "8000");
 
 /** Lookups come back as an array, or as { results: [...] } from the lookup endpoints. */
-export const normalizeLookupResult = (result: unknown): { items: unknown[]; count: number } => {
-	let items: unknown[] = [];
-
-	if (Array.isArray(result)) {
-		items = result;
-	} else if (result && typeof result === "object" && Array.isArray((result as any).results)) {
-		items = (result as any).results;
+export const normalizeLookupResult = (result: unknown, status = 200): { items: Record<string, unknown>[]; count: number } => {
+	const items = isRecord(result) ? result.results : result;
+	if (status !== 200 || !Array.isArray(items) || !items.every(item => isRecord(item) && isNonemptyString(item.id))) {
+		throw new Error("Invalid TOPdesk lookup response.");
 	}
 
 	return { items, count: items.length };
@@ -50,7 +48,7 @@ const simpleLookupNode = (lookup: ISimpleLookup) => createTopdeskRequestNode({
 		path: `${TAS_API}/incidents/${lookup.path}`,
 		timeoutMs: config.timeoutMs
 	}),
-	transformResult: normalizeLookupResult
+	transformResult: (result, _config, status) => normalizeLookupResult(result, status)
 });
 
 export const [
@@ -122,7 +120,7 @@ const namedLookupNode = (lookup: INamedLookup) => createTopdeskRequestNode({
 			timeoutMs: config.timeoutMs
 		};
 	},
-	transformResult: normalizeLookupResult
+	transformResult: (result, _config, status) => normalizeLookupResult(result, status)
 });
 
 export const [

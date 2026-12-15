@@ -1,10 +1,10 @@
 import { createNodeDescriptor, INodeFunctionBaseParams } from "@cognigy/extension-tools";
 import { connectionField, lockedMiniNodeConstraints, miniNodeAppearance, setChildNode, textField, TOPDESK_COLOR } from "../../lib/nodeFields";
-import { storageFields, storageSection, storeResult } from "../../lib/storage";
-import { incidentPath, isTopdeskHttpStatus, serializeTopdeskError, topdeskRequest } from "../../lib/topdeskClient";
+import { prepareResult, storageFields, storageSection, storeResult, validateStorage } from "../../lib/storage";
+import { createDeadline, incidentPath, isTopdeskHttpStatus, serializeTopdeskError, topdeskRequestWithStatus } from "../../lib/topdeskClient";
 import { IStorageConfig, ITopdeskConnection } from "../../lib/types";
-import { optionalText } from "../../lib/validation";
-import { identifierField, identifierTypeField, timeoutField } from "./shared";
+import { incidentProjection, projectIncident } from "./projection";
+import { identifierField, identifierTypeField, requireIncident, timeoutField } from "./shared";
 
 interface IGetIncidentConfig extends IStorageConfig {
 	connection: ITopdeskConnection;
@@ -31,7 +31,7 @@ export const getIncidentNode = createNodeDescriptor({
 		connectionField,
 		identifierTypeField,
 		identifierField,
-		textField("fields", "Fields", "Optional comma-separated list of fields to return, for example number,status,processingStatus,closed."),
+		textField("fields", "Fields", "Optional top-level fields to store locally, for example number,status,processingStatus,closed."),
 		timeoutField,
 		...storageFields("topdesk.incident")
 	],
@@ -67,23 +67,27 @@ export const getIncidentNode = createNodeDescriptor({
 		]
 	},
 	function: async ({ cognigy, config, childConfigs }: IGetIncidentParams) => {
-		const { api } = cognigy;
+		validateStorage(cognigy, config);
+		let branch: string;
+		let result: unknown;
 
 		try {
-			const fields = optionalText(config.fields);
-			const result = await topdeskRequest(config.connection, {
+			const fields = incidentProjection(config.fields);
+			const response = await topdeskRequestWithStatus(config.connection, {
 				method: "GET",
 				path: incidentPath(config.identifierType, config.identifier),
-				params: fields ? { fields } : undefined,
+				deadline: createDeadline(),
 				timeoutMs: config.timeoutMs
 			});
 
-			setChildNode(api, childConfigs, result ? "onFoundIncident" : "onNotFoundIncident");
-			storeResult(cognigy, config, result);
+			result = prepareResult(projectIncident(requireIncident(response.data, response.status), fields));
+			branch = "onFoundIncident";
 		} catch (error) {
-			setChildNode(api, childConfigs, isTopdeskHttpStatus(error, 404) ? "onNotFoundIncident" : "onErrorIncident");
-			storeResult(cognigy, config, serializeTopdeskError(error));
+			branch = isTopdeskHttpStatus(error, 404) ? "onNotFoundIncident" : "onErrorIncident";
+			result = prepareResult(serializeTopdeskError(error));
 		}
+		setChildNode(cognigy.api, childConfigs, branch);
+		storeResult(cognigy, config, result);
 	}
 });
 

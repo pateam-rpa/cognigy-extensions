@@ -1,26 +1,28 @@
 import { createNodeDescriptor, INodeFunctionBaseParams } from "@cognigy/extension-tools";
 import { parseJsonObject } from "../../lib/json";
 import { connectionField, lockedMiniNodeConstraints, miniNodeAppearance, selectField, setChildNode, textField, TOPDESK_COLOR } from "../../lib/nodeFields";
-import { storageFields, storageSection, storeResult } from "../../lib/storage";
+import { prepareResult, storageFields, storageSection, storeResult, validateStorage } from "../../lib/storage";
 import {
+	createDeadline,
 	serializeTopdeskError,
 	TAS_API,
 	toTopdeskHtml,
-	topdeskErrorText,
-	topdeskRequest,
 	topdeskRequestWithStatus
 } from "../../lib/topdeskClient";
 import { IStorageConfig, ITopdeskConnection } from "../../lib/types";
-import { optionalText } from "../../lib/validation";
+import { optionalBoolean, optionalText } from "../../lib/validation";
+import { normalizeLookupResult } from "../discovery/discovery";
+import { BRIEF_DESCRIPTION_MAX, classificationField, hasIncidentIdentity, isNonemptyString, isRecord, nameRef, UUID_PATTERN } from "./shared";
 
-export const BRIEF_DESCRIPTION_MAX = 80;
+export { BRIEF_DESCRIPTION_MAX } from "./shared";
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DYNAMIC_NAME_MAX = 109;
+const INHERITED_FIELDS = ["caller", "callerLookup", "callType", "impact", "urgency", "priority", "object", "location", "branch"];
 
 export interface IIncidentInput {
-	callerEmail: string;
-	briefDescription: string;
+	callerEmail?: string;
+	briefDescription?: string;
+	mainIncident?: string;
 	request?: string;
 	action?: string;
 	actionInvisibleForCaller?: boolean;
@@ -37,25 +39,10 @@ export interface IIncidentInput {
 	additionalFields?: Record<string, unknown>;
 }
 
-interface ICreateIncidentConfig extends IStorageConfig {
+interface ICreateIncidentConfig extends IStorageConfig, Omit<IIncidentInput, "additionalFields"> {
 	connection: ITopdeskConnection;
 	dryRun?: boolean;
-	callerEmail: string;
-	briefDescription: string;
-	request?: string;
-	action?: string;
-	actionInvisibleForCaller?: boolean;
-	status?: string;
-	entryType?: string;
-	callType?: string;
-	category?: string;
-	subcategory?: string;
-	impact?: string;
-	urgency?: string;
-	priority?: string;
-	processingStatus?: string;
 	operatorGroup?: string;
-	externalNumber?: string;
 	additionalFields?: unknown;
 	unregisteredCallerFallback?: boolean;
 	timeoutMs?: unknown;
@@ -66,12 +53,28 @@ interface ICreateIncidentParams extends INodeFunctionBaseParams {
 	childConfigs: any[];
 }
 
+const mainReference = (input: IIncidentInput): { id: string } | { number: string } | undefined => {
+	const reference = isNonemptyString(input.mainIncident) ? input.mainIncident.trim() : undefined;
+	if (reference) {
+		return UUID_PATTERN.test(reference) ? { id: reference } : { number: reference };
+	}
+	const raw = input.additionalFields?.mainIncident;
+	if (!isRecord(raw) || Object.keys(raw).length !== 1) {
+		return undefined;
+	}
+	if (isNonemptyString(raw.id) && UUID_PATTERN.test(raw.id.trim())) {
+		return { id: raw.id.trim() };
+	}
+	return isNonemptyString(raw.number) ? { number: raw.number.trim() } : undefined;
+};
+
 /** Returns a list of validation errors (empty = valid). */
 export const validateIncidentInput = (input: IIncidentInput): string[] => {
 	const errors: string[] = [];
 	const brief = (input.briefDescription || "").trim();
+	const partial = optionalText(input.status) === "partial";
 
-	if (!brief) {
+	if (!partial && !brief) {
 		errors.push("Brief Description is required.");
 	}
 
@@ -79,21 +82,28 @@ export const validateIncidentInput = (input: IIncidentInput): string[] => {
 		errors.push(`Brief Description is longer than ${BRIEF_DESCRIPTION_MAX} characters (${brief.length}).`);
 	}
 
-	if (!EMAIL_PATTERN.test((input.callerEmail || "").trim())) {
-		errors.push("Caller Email is not a valid email address.");
+	if ((optionalText(input.externalNumber) || "").length > 60) {
+		errors.push("External Number must be at most 60 characters.");
+	}
+
+	if (partial) {
+		if (!mainReference(input)) {
+			errors.push("Partial incidents require a Main Incident number or UUID.");
+		}
+		const inherited = INHERITED_FIELDS.filter(key => optionalText(input[key]) || input.additionalFields?.[key] != null);
+		if (inherited.length) {
+			errors.push(`Partial incidents inherit these fields from the main incident. Remove ${inherited.join(", ")}.`);
+		}
+	} else {
+		if (!EMAIL_PATTERN.test((input.callerEmail || "").trim())) {
+			errors.push("Caller Email is not a valid email address.");
+		}
+		if (optionalText(input.mainIncident) || input.additionalFields?.mainIncident != null) {
+			errors.push("Main Incident is only valid for a partial incident.");
+		}
 	}
 
 	return errors;
-};
-
-const nameRef = (value: unknown): { name: string } | { id: string } | undefined => {
-	const text = optionalText(value);
-
-	if (!text) {
-		return undefined;
-	}
-
-	return UUID_PATTERN.test(text) ? { id: text } : { name: text };
 };
 
 const dropEmpty = (value: Record<string, unknown>): Record<string, unknown> => {
@@ -123,15 +133,17 @@ export const buildIncidentPayload = (
 	operatorGroupId: string | undefined,
 	useUnregisteredCaller = false
 ): Record<string, unknown> => {
-	const email = input.callerEmail.trim();
+	const email = optionalText(input.callerEmail) || "";
+	const status = optionalText(input.status) || "firstLine";
+	const partial = status === "partial";
 
-	return dropEmpty({
+	const payload = dropEmpty({
 		...(input.additionalFields || {}),
-		status: optionalText(input.status) || "firstLine",
-		...(useUnregisteredCaller
-			? { caller: { email, dynamicName: email.slice(0, DYNAMIC_NAME_MAX) } }
-			: { callerLookup: { email } }),
-		briefDescription: input.briefDescription.trim(),
+		status,
+		mainIncident: partial ? mainReference(input) : undefined,
+		caller: useUnregisteredCaller ? { email, dynamicName: email.slice(0, DYNAMIC_NAME_MAX) } : undefined,
+		callerLookup: useUnregisteredCaller ? undefined : { email },
+		briefDescription: optionalText(input.briefDescription),
 		request: optionalText(input.request) ? toTopdeskHtml(input.request) : undefined,
 		action: optionalText(input.action) ? toTopdeskHtml(input.action) : undefined,
 		actionInvisibleForCaller: optionalText(input.action) && input.actionInvisibleForCaller ? true : undefined,
@@ -146,52 +158,62 @@ export const buildIncidentPayload = (
 		operatorGroup: operatorGroupId ? { id: operatorGroupId } : undefined,
 		externalNumber: optionalText(input.externalNumber)
 	});
+	if (partial) {
+		INHERITED_FIELDS.forEach(key => delete payload[key]);
+	}
+	return payload;
 };
 
 /** Exact (case-insensitive) name match in GET /incidents/operatorgroups/lookup. A UUID is used as is. */
 export const resolveOperatorGroupId = async (
 	connection: ITopdeskConnection,
 	nameOrId: string,
-	timeoutMs: unknown
+	timeoutMs: unknown,
+	deadline = createDeadline()
 ): Promise<string> => {
 	if (UUID_PATTERN.test(nameOrId)) {
 		return nameOrId;
 	}
 
-	const body = await topdeskRequest<any>(connection, {
+	const response = await topdeskRequestWithStatus(connection, {
 		method: "GET",
 		path: `${TAS_API}/incidents/operatorgroups/lookup`,
 		params: {
 			name: nameOrId,
 			archived: false
 		},
-		timeoutMs
+		timeoutMs,
+		deadline
 	});
-	const results: any[] = Array.isArray(body) ? body : (body && Array.isArray(body.results) ? body.results : []);
-	const match = results.find((item: any) => String(item && item.name || "").trim().toLowerCase() === nameOrId.trim().toLowerCase());
+	const { items } = normalizeLookupResult(response.data, response.status);
+	const matches = items.filter(item => isNonemptyString(item.name) && item.name.trim().toLowerCase() === nameOrId.trim().toLowerCase());
 
-	if (!match || !match.id) {
-		throw new Error(`Operator group "${nameOrId}" was not found in TOPdesk.`);
+	if (matches.length !== 1) {
+		throw new Error("Expected exactly one TOPdesk operator group with this name.");
 	}
 
-	return String(match.id);
+	return String(matches[0].id);
 };
 
-/** True when a 400/404 response is about the caller lookup (then the unregistered-caller fallback may help). */
+/** Only the known callerLookup no-match fixture is safe to retry. Unknown/localized errors require review. */
 export const isCallerError = (error: any): boolean => {
 	const response = error && error.response;
-	const status = response && response.status;
-
-	return (status === 400 || status === 404) && /caller/i.test(topdeskErrorText(response.data) || "");
+	if (response?.status !== 400) {
+		return false;
+	}
+	const entries = Array.isArray(response.data) ? response.data : [response.data];
+	return entries.length === 1 && isRecord(entries[0]) && entries[0].errorCode == null &&
+		entries[0].message === "No caller found for callerLookup";
 };
 
 const toInput = (config: ICreateIncidentConfig): IIncidentInput => ({
 	callerEmail: String(config.callerEmail || ""),
+	mainIncident: config.mainIncident,
 	briefDescription: String(config.briefDescription || ""),
 	request: config.request,
 	action: config.action,
-	actionInvisibleForCaller: config.actionInvisibleForCaller === true,
-	status: config.status,
+	actionInvisibleForCaller: optionalBoolean(config.actionInvisibleForCaller, false),
+	status: optionalText(config.status),
 	entryType: config.entryType,
 	callType: config.callType,
 	category: config.category,
@@ -205,10 +227,15 @@ const toInput = (config: ICreateIncidentConfig): IIncidentInput => ({
 });
 
 export const createIncident = async (config: ICreateIncidentConfig): Promise<{ created: boolean; result: Record<string, unknown> }> => {
+	const deadline = createDeadline();
 	let input: IIncidentInput;
+	let dryRun: boolean;
+	let fallbackEnabled: boolean;
 
 	try {
 		input = toInput(config);
+		dryRun = optionalBoolean(config.dryRun, false);
+		fallbackEnabled = optionalBoolean(config.unregisteredCallerFallback, true);
 	} catch (error) {
 		return { created: false, result: { created: false, ...serializeTopdeskError(error) } };
 	}
@@ -228,7 +255,7 @@ export const createIncident = async (config: ICreateIncidentConfig): Promise<{ c
 
 	const operatorGroupName = optionalText(config.operatorGroup);
 
-	if (config.dryRun === true) {
+	if (dryRun) {
 		return {
 			created: true,
 			result: {
@@ -245,29 +272,41 @@ export const createIncident = async (config: ICreateIncidentConfig): Promise<{ c
 	}
 
 	let callerFallbackUsed = false;
+	let postAttempted = false;
 
 	try {
-		const operatorGroupId = operatorGroupName ? await resolveOperatorGroupId(config.connection, operatorGroupName, config.timeoutMs) : undefined;
-		const send = (useUnregisteredCaller: boolean) => topdeskRequestWithStatus<any>(config.connection, {
-			method: "POST",
-			path: `${TAS_API}/incidents`,
-			data: buildIncidentPayload(input, operatorGroupId, useUnregisteredCaller),
-			timeoutMs: config.timeoutMs
-		});
+		const operatorGroupId = operatorGroupName ? await resolveOperatorGroupId(config.connection, operatorGroupName, config.timeoutMs, deadline) : undefined;
+		const send = (useUnregisteredCaller: boolean) => {
+			const data = buildIncidentPayload(input, operatorGroupId, useUnregisteredCaller);
+			postAttempted = false;
+			return topdeskRequestWithStatus(config.connection, {
+				method: "POST",
+				path: `${TAS_API}/incidents`,
+				data,
+				timeoutMs: config.timeoutMs,
+				onDispatch: () => {
+					postAttempted = true;
+					callerFallbackUsed = useUnregisteredCaller;
+				},
+				deadline
+			});
+		};
 		let response;
 
 		try {
 			response = await send(false);
 		} catch (error) {
-			if (config.unregisteredCallerFallback === false || !isCallerError(error)) {
+			if (input.status === "partial" || !fallbackEnabled || !isCallerError(error)) {
 				throw error;
 			}
 
-			callerFallbackUsed = true;
 			response = await send(true);
 		}
 
-		const incident = response.data || {};
+		const incident = response.data;
+		if (response.status !== 201 || !hasIncidentIdentity(incident)) {
+			throw new Error("Incident creation was not confirmed. Check TOPdesk before retrying.");
+		}
 
 		return {
 			created: true,
@@ -282,23 +321,21 @@ export const createIncident = async (config: ICreateIncidentConfig): Promise<{ c
 			}
 		};
 	} catch (error) {
+		const failure = serializeTopdeskError(error);
+		const status = failure.error.status;
+		const unconfirmed = postAttempted && (typeof status !== "number" || status < 400 || status === 408 || status >= 500);
 		return {
 			created: false,
 			result: {
 				dryRun: false,
 				created: false,
 				callerFallbackUsed,
-				...serializeTopdeskError(error)
+				...(unconfirmed ? { unconfirmed: true, externalNumber: optionalText(input.externalNumber) } : {}),
+				...failure
 			}
 		};
 	}
 };
-
-const classificationField = (key: string, label: string) => textField(
-	key,
-	label,
-	"Optional. Name as shown in TOPdesk, or its ID."
-);
 
 export const createIncidentNode = createNodeDescriptor({
 	type: "createIncident",
@@ -310,8 +347,9 @@ export const createIncidentNode = createNodeDescriptor({
 	},
 	fields: [
 		connectionField,
-		textField("callerEmail", "Caller Email", "Email address of the caller. TOPdesk matches it to a person with the Caller flag.", true),
-		textField("briefDescription", "Brief Description", `Short summary, at most ${BRIEF_DESCRIPTION_MAX} characters.`, true),
+		textField("mainIncident", "Main Incident", "For partials, enter the main incident number or UUID. The caller, call type, priority, impact and urgency are inherited.", false, undefined, { key: "status", value: "partial" }),
+		textField("callerEmail", "Caller Email", "Required except for partials, which inherit the caller from the main incident."),
+		textField("briefDescription", "Brief Description", `Up to ${BRIEF_DESCRIPTION_MAX} characters. Required except for partials.`),
 		{
 			key: "request",
 			label: { default: "Request" },
@@ -344,7 +382,7 @@ export const createIncidentNode = createNodeDescriptor({
 		classificationField("priority", "Priority"),
 		classificationField("processingStatus", "Processing Status"),
 		textField("operatorGroup", "Operator Group", "Optional. Operator group name (looked up) or ID."),
-		textField("externalNumber", "External Number", "Optional reference to the conversation or another system."),
+		textField("externalNumber", "External Number", "Optional reference for reconciliation, up to 60 characters."),
 		{
 			key: "additionalFields",
 			label: { default: "Additional Fields" },
@@ -357,7 +395,7 @@ export const createIncidentNode = createNodeDescriptor({
 			label: { default: "Unregistered Caller Fallback" },
 			type: "toggle",
 			defaultValue: true,
-			description: { default: "If the email is not a known caller, retry once with an unregistered caller using that email." }
+			description: { default: "Retry once only on the recognized caller lookup no-match response. Never retries partial incidents." }
 		},
 		{
 			key: "dryRun",
@@ -374,13 +412,13 @@ export const createIncidentNode = createNodeDescriptor({
 			key: "ticket",
 			label: { default: "Incident" },
 			defaultCollapsed: false,
-			fields: ["callerEmail", "briefDescription", "request", "action", "actionInvisibleForCaller"]
+			fields: ["status", "mainIncident", "callerEmail", "briefDescription", "request", "action", "actionInvisibleForCaller"]
 		},
 		{
 			key: "classification",
 			label: { default: "Classification" },
 			defaultCollapsed: true,
-			fields: ["status", "entryType", "callType", "category", "subcategory", "impact", "urgency", "priority", "processingStatus", "operatorGroup", "externalNumber"]
+			fields: ["entryType", "callType", "category", "subcategory", "impact", "urgency", "priority", "processingStatus", "operatorGroup", "externalNumber"]
 		},
 		{
 			key: "advanced",
@@ -407,10 +445,18 @@ export const createIncidentNode = createNodeDescriptor({
 		]
 	},
 	function: async ({ cognigy, config, childConfigs }: ICreateIncidentParams) => {
+		validateStorage(cognigy, config);
 		const outcome = await createIncident(config);
-
-		setChildNode(cognigy.api, childConfigs, outcome.created ? "onIncidentCreated" : "onIncidentFailed");
-		storeResult(cognigy, config, outcome.result);
+		let created = outcome.created;
+		let result: unknown;
+		try {
+			result = prepareResult(outcome.result, outcome.result.created === true);
+		} catch (error) {
+			created = false;
+			result = prepareResult({ created: false, ...serializeTopdeskError(error) });
+		}
+		setChildNode(cognigy.api, childConfigs, created ? "onIncidentCreated" : "onIncidentFailed");
+		storeResult(cognigy, config, result);
 	}
 });
 

@@ -110,7 +110,7 @@ const nodeTypes = extension.nodes.map(node => node.type);
 const nodeByType = type => extension.nodes.find(node => node.type === type);
 
 assert.deepStrictEqual(connectionTypes, ["topdesk-basic"]);
-assert.deepStrictEqual(extension.connections[0].fields.map(field => field.fieldName), ["host", "username", "applicationToken"]);
+assert.deepStrictEqual(extension.connections[0].fields.map(field => field.fieldName), ["host", "username", "applicationToken", "allowedDownloadOrigins", "allowedWebhookPaths"]);
 assert.deepStrictEqual(knowledgeTypes, ["topdeskKnowledgeConnector"]);
 
 [
@@ -185,7 +185,7 @@ knowledge.fields.forEach(field => {
 
 assert.strictEqual(normalizeBaseUrl("topdesk.example.test"), "https://topdesk.example.test");
 assert.strictEqual(normalizeBaseUrl("https://topdesk.example.test/tas/"), "https://topdesk.example.test");
-assert.strictEqual(normalizeBaseUrl("http://localhost:8080"), "http://localhost:8080");
+assert.throws(() => normalizeBaseUrl("http://localhost:8080"), /must use https/);
 assert.throws(() => normalizeBaseUrl("http://topdesk.example.test"), /must use https/);
 assert.throws(() => normalizeBaseUrl(""), /TOPdesk Host is required/);
 
@@ -253,7 +253,7 @@ assert.throws(() => decodeBase64File("not base64!"), /valid base64/);
 
 assert.deepStrictEqual(normalizeLookupResult([{ id: "1" }]), { items: [{ id: "1" }], count: 1 });
 assert.deepStrictEqual(normalizeLookupResult({ results: [{ id: "2" }] }), { items: [{ id: "2" }], count: 1 });
-assert.deepStrictEqual(normalizeLookupResult(null), { items: [], count: 0 });
+assert.throws(() => normalizeLookupResult(null), /lookup response/);
 
 assert.strictEqual(validateWebhookPath("/services/action-v1/api/webhooks/chatbot"), "/services/action-v1/api/webhooks/chatbot");
 ["https://evil.example/x", "//evil.example/x", "/services/../tas", "/a%2e%2e/b", "/a\\b", "services/x"]
@@ -296,8 +296,8 @@ assert.throws(() => validateVisibility("everyone"), /Visibility must be one of/)
 assert.strictEqual(validateLanguage("nl-NL"), "nl-NL");
 assert.throws(() => validateLanguage("dutch language"), /BCP 47/);
 
-const baseScopeOptions = { visibility: "ssp", statusNames: [], includeNews: false, includeOperatorComments: false };
-assert.strictEqual(buildKnowledgeQuery(baseScopeOptions), "archived==false;news==false;visibility.sspVisibility=in=(\"VISIBLE\",\"VISIBLE_IN_PERIOD\")");
+const baseScopeOptions = { origin: connection.host, visibility: "ssp", statusNames: [], includeNews: false, includeOperatorComments: false };
+assert.strictEqual(buildKnowledgeQuery(baseScopeOptions), "archived==false;news==false;visibility.sspVisibility=in=(\"VISIBLE\",\"VISIBLE_IN_PERIOD\");visibility.sspVisibilityFilteredOnBranches==false");
 assert.strictEqual(buildKnowledgeQuery({ ...baseScopeOptions, visibility: "public", includeNews: true }), "archived==false;visibility.publicKnowledgeItem==true");
 assert.strictEqual(
 	buildKnowledgeQuery({ ...baseScopeOptions, visibility: "operator", statusNames: ["Published"], parentNumber: "KI 0001" }),
@@ -311,12 +311,15 @@ assert.notStrictEqual(scopeA.scopeKey, scopeC.scopeKey, "Different languages nee
 assert.strictEqual(scopeA.scopeLabel, "Self-Service en");
 
 const now = new Date("2026-06-01T00:00:00Z");
-assert.strictEqual(isVisibleNow({ visibility: { sspVisibility: "VISIBLE_IN_PERIOD", sspVisibleFrom: "2026-01-01T00:00:00Z", sspVisibleUntil: "2026-12-31T00:00:00Z" } }, "ssp", now), true);
-assert.strictEqual(isVisibleNow({ visibility: { sspVisibility: "VISIBLE_IN_PERIOD", sspVisibleUntil: "2026-02-01T00:00:00Z" } }, "ssp", now), false);
+const unrestricted = { sspVisibility: "VISIBLE", sspVisibilityFilteredOnBranches: false };
+const timed = { ...unrestricted, sspVisibility: "VISIBLE_IN_PERIOD", sspVisibleFrom: "2026-01-01T00:00:00Z" };
+assert.strictEqual(isVisibleNow({ visibility: { ...timed, sspVisibleUntil: "2026-12-31T00:00:00Z" } }, "ssp", now), true);
+assert.strictEqual(isVisibleNow({ visibility: { ...timed, sspVisibleUntil: "2026-02-01T00:00:00Z" } }, "ssp", now), false);
 assert.strictEqual(isVisibleNow({ visibility: { sspVisibility: "VISIBLE_IN_PERIOD", sspVisibleUntil: "2026-02-01T00:00:00Z" } }, "operator", now), true);
 
 const itemWithComments = {
 	id: "ki-1",
+	visibility: unrestricted,
 	translation: {
 		content: {
 			title: "Reset password",
@@ -554,15 +557,15 @@ const run = async () => {
 			return reply(config, 200, {
 				item: [
 					{ ...itemWithComments, number: "KI 0001", modificationDate: "2026-05-01T00:00:00Z", urls: { public: "https://topdesk.example.test/public/ki-1" } },
-					{ id: "ki-2", number: "KI 0002", translation: { content: { title: "Unchanged" } } },
-					{ id: "ki-3", number: "KI 0003" },
-					{ id: "ki-4", number: "KI 0004", translation: { content: { title: "Expired" } }, visibility: { sspVisibility: "VISIBLE_IN_PERIOD", sspVisibleUntil: "2020-01-01T00:00:00Z" } }
+					{ id: "ki-2", number: "KI 0002", visibility: unrestricted, translation: { content: { title: "Unchanged" } } },
+					{ id: "ki-3", number: "KI 0003", visibility: unrestricted },
+					{ id: "ki-4", number: "KI 0004", translation: { content: { title: "Expired" } }, visibility: { ...timed, sspVisibleFrom: "2019-01-01T00:00:00Z", sspVisibleUntil: "2020-01-01T00:00:00Z" } }
 				]
 			});
 		}
 
 		if (path === "/services/knowledge-base-v1/knowledgeItems/ki-3") {
-			return reply(config, 200, { id: "ki-3", number: "KI 0003", translation: { content: { title: "From detail", content: "<p>Body</p>" } } });
+			return reply(config, 200, { id: "ki-3", number: "KI 0003", visibility: unrestricted, translation: { content: { title: "From detail", content: "<p>Body</p>" } } });
 		}
 
 		throw new Error(`Unexpected request ${path}`);
@@ -586,9 +589,9 @@ const run = async () => {
 		});
 	});
 	assert.deepStrictEqual(upserts.map(item => item.externalIdentifier.split(":item:")[1]), ["ki-1", "ki-2", "ki-3"]);
-	assert.strictEqual(upserts[0].name, "TOPdesk: Self-Service: KI 0001 Reset password");
+	assert.match(upserts[0].name, /^TOPdesk: Self-Service: KI 0001 Reset password \[[a-f0-9]{12}\]$/);
 	assert.deepStrictEqual(upserts[0].tags, ["topdesk", "knowledge", "custom"]);
-	assert.match(upserts[0].contentHashOrTimestamp, /^2026-05-01T00:00:00Z\|default\|no-comments$/);
+	assert.match(upserts[0].contentHashOrTimestamp, /^[a-f0-9]{64}$/);
 	assert(/^[A-Za-z0-9 ]+$/.test(upserts[0].description), "Source descriptions must be sanitized.");
 	assert(chunks.every(chunk => !chunk.text.includes("Internal only")), "Operator comments must not be imported by default.");
 	assert(chunks.some(chunk => chunk.text.includes("From detail")), "Items without content should be read from the detail endpoint.");

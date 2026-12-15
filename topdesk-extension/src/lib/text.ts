@@ -1,4 +1,4 @@
-const decodeHtmlEntity = (entity: string): string => {
+const decodeHtmlEntity = (entity: string, onInvalidEntity?: () => void): string => {
 	const namedEntities: Record<string, string> = {
 		amp: "&",
 		apos: "'",
@@ -15,31 +15,30 @@ const decodeHtmlEntity = (entity: string): string => {
 			? Number.parseInt(rawValue.slice(1), 16)
 			: Number.parseInt(rawValue, 10);
 
-		if (Number.isFinite(codePoint)) {
+		if (codePoint > 0 && codePoint <= 0x10ffff && !(codePoint >= 0xd800 && codePoint <= 0xdfff)) {
 			return String.fromCodePoint(codePoint);
 		}
+		onInvalidEntity?.();
+		return "\ufffd";
 	}
 
-	return namedEntities[entity.toLowerCase()] || `&${entity};`;
+	const decoded = namedEntities[entity.toLowerCase()];
+	return typeof decoded === "string" ? decoded : `&${entity};`;
 };
 
-export const decodeHtmlEntities = (value: string): string => {
-	return value.replace(/&([a-z]+|#[0-9]+|#x[a-f0-9]+);/gi, (_match: string, entity: string) => decodeHtmlEntity(entity));
+export const decodeHtmlEntities = (value: string, onInvalidEntity?: () => void): string => {
+	return value.replace(/&([a-z]+|#[0-9]+|#x[a-f0-9]+);/gi, (_match: string, entity: string) => decodeHtmlEntity(entity, onInvalidEntity));
 };
 
-export const stripHtml = (value: string): string => {
+export const stripHtml = (value: string, onInvalidEntity?: () => void): string => {
 	const textWithoutTags = value
-		.replace(/<script[\s\S]*?<\/script>/gi, " ")
-		.replace(/<style[\s\S]*?<\/style>/gi, " ")
+		.replace(/<script\b[\s\S]*?(?:<\/script>|$)/gi, " ")
+		.replace(/<style\b[\s\S]*?(?:<\/style>|$)/gi, " ")
 		.replace(/<br\s*\/?>/gi, "\n")
 		.replace(/<\/(p|div|li|tr|h[1-6]|section|article)>/gi, "\n")
-		.replace(/<[^>]+>/g, " ")
-		.replace(/[ \t]+/g, " ")
-		.replace(/\n[ \t]+/g, "\n")
-		.replace(/\n{3,}/g, "\n\n")
-		.trim();
+		.replace(/<[a-z!/?][^<>]*>/gi, " ");
 
-	return decodeHtmlEntities(textWithoutTags);
+	return normalizePlainText(textWithoutTags, onInvalidEntity);
 };
 
 const hardSplit = (text: string, maxCharacters: number): string[] => {
@@ -51,6 +50,11 @@ const hardSplit = (text: string, maxCharacters: number): string[] => {
 
 		if (splitIndex < Math.floor(maxCharacters * 0.5)) {
 			splitIndex = maxCharacters;
+		}
+
+		// Keep supplementary characters decoded from numeric entities in one chunk.
+		if (splitIndex > 1 && /[\ud800-\udbff]/.test(remaining[splitIndex - 1]) && /[\udc00-\udfff]/.test(remaining[splitIndex])) {
+			splitIndex -= 1;
 		}
 
 		chunks.push(remaining.slice(0, splitIndex).trim());
@@ -104,8 +108,8 @@ export const chunkText = (text: string, maxCharacters: number): string[] => {
 	return chunks;
 };
 
-export const normalizePlainText = (value: string): string => {
-	return decodeHtmlEntities(value)
+export const normalizePlainText = (value: string, onInvalidEntity?: () => void): string => {
+	return decodeHtmlEntities(value, onInvalidEntity)
 		.replace(/\r\n?/g, "\n")
 		.replace(/[ \t]+/g, " ")
 		.replace(/\n[ \t]+/g, "\n")

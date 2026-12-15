@@ -2,21 +2,9 @@ import { parseJsonObject } from "../../lib/json";
 import { createTopdeskRequestNode, ITopdeskNodeConfig } from "../../lib/nodeFactory";
 import { textField } from "../../lib/nodeFields";
 import { incidentPath, toTopdeskHtml } from "../../lib/topdeskClient";
-import { optionalText, requiredText } from "../../lib/validation";
-import { BRIEF_DESCRIPTION_MAX, resolveOperatorGroupId } from "./createIncident";
-import { identifierField, identifierTypeField, timeoutField } from "./shared";
-
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const nameRef = (value: unknown): { name: string } | { id: string } | undefined => {
-	const text = optionalText(value);
-
-	if (!text) {
-		return undefined;
-	}
-
-	return UUID_PATTERN.test(text) ? { id: text } : { name: text };
-};
+import { optionalBoolean, optionalText, requiredText } from "../../lib/validation";
+import { resolveOperatorGroupId } from "./createIncident";
+import { BRIEF_DESCRIPTION_MAX, classificationField, identifierField, identifierTypeField, nameRef, requireIncident, timeoutField } from "./shared";
 
 const CLASSIFICATION_KEYS = [
 	"callType",
@@ -27,6 +15,10 @@ const CLASSIFICATION_KEYS = [
 	"priority",
 	"processingStatus"
 ];
+
+// Incident API 4.2.10 documents 201 for PATCH by number and 200 by ID.
+const patchResult = (result: unknown, config: ITopdeskNodeConfig, status: number) =>
+	requireIncident(result, status, optionalText(config.identifierType) !== "id");
 
 /** PATCH body with only the fields that were filled in. Raw JSON fields are merged first. */
 export const buildIncidentPatch = (config: Record<string, unknown>, operatorGroupId?: string): Record<string, unknown> => {
@@ -74,14 +66,12 @@ export const buildProgressEntry = (config: Record<string, unknown>): Record<stri
 		[entryType]: toTopdeskHtml(text)
 	};
 
-	if (entryType === "action" && config.invisibleForCaller === true) {
+	if (entryType === "action" && optionalBoolean(config.invisibleForCaller, false)) {
 		body.actionInvisibleForCaller = true;
 	}
 
 	return body;
 };
-
-const classificationField = (key: string, label: string) => textField(key, label, "Optional. Name as shown in TOPdesk, or its ID.");
 
 export const updateIncidentNode = createTopdeskRequestNode({
 	type: "updateIncident",
@@ -135,7 +125,7 @@ export const updateIncidentNode = createTopdeskRequestNode({
 	buildRequest: async (config: ITopdeskNodeConfig) => {
 		const path = incidentPath(config.identifierType, config.identifier);
 		const operatorGroup = optionalText(config.operatorGroup);
-		const operatorGroupId = operatorGroup ? await resolveOperatorGroupId(config.connection, operatorGroup, config.timeoutMs) : undefined;
+		const operatorGroupId = operatorGroup ? await resolveOperatorGroupId(config.connection, operatorGroup, config.timeoutMs, config.deadline) : undefined;
 
 		return {
 			method: "PATCH",
@@ -143,7 +133,8 @@ export const updateIncidentNode = createTopdeskRequestNode({
 			data: buildIncidentPatch(config, operatorGroupId),
 			timeoutMs: config.timeoutMs
 		};
-	}
+	},
+	transformResult: patchResult
 });
 
 export const addIncidentActionNode = createTopdeskRequestNode({
@@ -188,5 +179,6 @@ export const addIncidentActionNode = createTopdeskRequestNode({
 		path: incidentPath(config.identifierType, config.identifier),
 		data: buildProgressEntry(config),
 		timeoutMs: config.timeoutMs
-	})
+	}),
+	transformResult: patchResult
 });

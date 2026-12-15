@@ -24,7 +24,18 @@ const NO_CACHE_HEADERS: Record<string, string> = {
 	Pragma: "no-cache",
 	Expires: "0"
 };
-const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]", "::1"];
+const NODE_BUDGET_MS = 18000;
+
+/** One absolute deadline per workflow node, shared by lookups, downloads and writes. */
+export const createDeadline = (): number => Date.now() + NODE_BUDGET_MS;
+
+export const requestBudget = (deadline: number, timeoutMs: number): { timeout: number; signal: AbortSignal } => {
+	const timeout = Math.min(timeoutMs, deadline - Date.now());
+	if (!Number.isSafeInteger(timeout) || timeout < MIN_REQUEST_TIMEOUT_MS) {
+		throw new Error("Insufficient time remaining for another TOPdesk request.");
+	}
+	return { timeout, signal: AbortSignal.timeout(timeout) };
+};
 
 export interface ITopdeskRequestOptions {
 	method: Method;
@@ -34,6 +45,8 @@ export interface ITopdeskRequestOptions {
 	headers?: Record<string, string>;
 	responseType?: AxiosRequestConfig["responseType"];
 	timeoutMs?: unknown;
+	deadline?: number;
+	onDispatch?: () => void;
 }
 
 export interface ITopdeskResponse<T> {
@@ -51,7 +64,7 @@ const ensureLeadingSlash = (value: string): string => value.startsWith("/") ? va
 
 /**
  * Accepts "yourcompany.topdesk.net", "https://yourcompany.topdesk.net/" or a URL with a path,
- * and returns the origin. Only https is allowed, except http for local test hosts.
+ * and returns the origin. Local tests use mocked HTTPS destinations.
  */
 export const normalizeBaseUrl = (host: unknown): string => {
 	const raw = requiredText(host, "TOPdesk Host");
@@ -64,9 +77,7 @@ export const normalizeBaseUrl = (host: unknown): string => {
 		throw new Error("TOPdesk Host must be a valid host name, for example yourcompany.topdesk.net.");
 	}
 
-	const local = LOCAL_HOSTS.includes(url.hostname);
-
-	if (url.protocol !== "https:" && !local) {
+	if (url.protocol !== "https:" || url.username || url.password || (/^[a-z][a-z\d+.-]*:\/\//i.test(raw) && !/^https:\/\//i.test(raw))) {
 		throw new Error("TOPdesk Host must use https.");
 	}
 
@@ -121,14 +132,30 @@ export const topdeskRequestWithStatus = async <T>(
 		headers["Content-Type"] = "application/json";
 	}
 
+	const budget = requestBudget(options.deadline ?? createDeadline(), resolveTimeout(options.timeoutMs, normalizedConnection.requestTimeoutMs));
+	options.onDispatch?.();
 	const response = await axios({
 		method: options.method,
 		url: `${normalizedConnection.baseUrl}${ensureLeadingSlash(options.path)}`,
-		params: options.params,
+		// Isolate each tenant from any ambient Axios defaults. Preserve the standard
+		// serializers for JSON bodies and multipart attachments after resetting headers.
+		auth: null,
+		params: null,
+		transformRequest: [
+			function (data, outbound) {
+				outbound.clear();
+				outbound.set(headers);
+				this.params = options.params;
+				return data;
+			},
+			...[].concat(axios.defaults.transformRequest)
+		],
 		data: options.data,
-		headers,
 		responseType: options.responseType,
-		timeout: resolveTimeout(options.timeoutMs, normalizedConnection.requestTimeoutMs)
+		maxContentLength: options.path.startsWith(KNOWLEDGE_API + "/") ? 32 * 1024 * 1024 : 8 * 1024 * 1024,
+		maxRedirects: 0,
+		timeout: budget.timeout,
+		signal: budget.signal
 	});
 
 	return {
@@ -153,44 +180,52 @@ export const topdeskErrorText = (body: unknown): string | undefined => {
 	}
 
 	if (typeof body === "string") {
-		return body.slice(0, 500);
+		// A gateway or proxy can return arbitrary content instead of a TOPdesk error.
+		return undefined;
 	}
 
 	if (Array.isArray(body)) {
-		const parts = body
-			.map((item: unknown) => isRecord(item) ? stringField(item.message) || stringField(item.errorCode) : stringField(item))
-			.filter(Boolean);
+		const parts = body.slice(0, 10)
+			.map((item: unknown) => isRecord(item) ? stringField(item.message) || stringField(item.errorCode) : undefined)
+			.filter(Boolean).map(part => part.slice(0, 500));
 		return parts.length ? parts.join("; ").slice(0, 500) : undefined;
 	}
 
 	if (isRecord(body)) {
-		return stringField(body.message) || stringField(body.error) || undefined;
+		return (stringField(body.message) || stringField(body.error))?.slice(0, 500);
 	}
 
 	return undefined;
+};
+
+// Persist only bounded, human-readable fields. Never copy raw HTTP bodies, headers or URLs.
+const safeMessage = (value: string): string => {
+	if (/<(?:!doctype|html|head|body|form)\b/i.test(value)) {
+		return "Unexpected HTML response from upstream service.";
+	}
+	return value.slice(0, 500)
+		.replace(/https?:\/\/\S+/gi, "[URL]")
+		.replace(/\b(?:basic|bearer)\s+\S+/gi, "[redacted]")
+		.replace(/\b(?:authorization|cookie|applicationToken|access[_-]?token|refresh[_-]?token|token|password|secret|api[-_]?key)\b["']?\s*[:=][\s\S]*/gi, "[redacted]");
 };
 
 export const serializeTopdeskError = (error: any): { error: Record<string, unknown> } => {
 	const response = error && error.response;
 	const data = response && response.data;
 	const thrownMessage = stringField(error && error.message) || stringField(error);
-	const timedOut = error && (error.code === "ECONNABORTED" || error.code === "ETIMEDOUT");
+	const timedOut = error && ["ECONNABORTED", "ETIMEDOUT", "ERR_CANCELED"].includes(error.code);
 	const errorBody: Record<string, unknown> = {
-		message: topdeskErrorText(data) || (timedOut ? "TOPdesk request timed out." : undefined) || thrownMessage || "TOPdesk request failed."
+		message: safeMessage(topdeskErrorText(data) || (timedOut ? "TOPdesk request timed out." : undefined) || thrownMessage || "TOPdesk request failed.")
 	};
 
-	if (response && response.status) {
+	if (response && Number.isInteger(response.status)) {
 		errorBody.status = response.status;
 	}
 
 	const firstItem = Array.isArray(data) && isRecord(data[0]) ? data[0] : isRecord(data) ? data : undefined;
 
-	if (firstItem && stringField(firstItem.errorCode)) {
-		errorBody.errorCode = stringField(firstItem.errorCode);
-	}
-
-	if (data !== undefined && data !== null && data !== "") {
-		errorBody.details = data;
+	if (firstItem && typeof firstItem.errorCode === "string" && firstItem.errorCode) {
+		errorBody.errorCode = safeMessage(firstItem.errorCode).slice(0, 100);
 	}
 
 	return {
@@ -214,6 +249,9 @@ export const toTopdeskHtml = (text: unknown): string => {
 /** Path segment for an incident addressed by number ("I 2411 012") or by id (UUID). */
 export const incidentPath = (identifierType: unknown, identifier: unknown): string => {
 	const value = requiredText(identifier, "Incident Number or ID");
+	if (value === "." || value === ".." || /[\u0000-\u001f]/.test(value)) {
+		throw new Error("Invalid incident number or ID.");
+	}
 	const type = optionalText(identifierType) === "id" ? "id" : "number";
 
 	return `${TAS_API}/incidents/${type}/${encodeURIComponent(value)}`;

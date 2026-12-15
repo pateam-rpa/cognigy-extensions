@@ -37,8 +37,8 @@ export const listProgressTrailNode = createTopdeskRequestNode({
 		},
 		timeoutMs: config.timeoutMs
 	}),
-	transformResult: (result: unknown) => {
-		const entries = asList(result);
-		return { entries, count: entries.length };
+	transformResult: (result, _config, status) => {
+		const entries = asList(result, status);
+		return { entries, count: entries.length, hasMore: status === 206 };
 	}
 });
