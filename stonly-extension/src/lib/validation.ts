@@ -22,12 +22,11 @@ export const optionalInteger = (value: unknown, fieldName: string): number | und
 		return undefined;
 	}
 
-	const numberValue = Number(text);
-	if (!Number.isInteger(numberValue)) {
+	if (!/^-?\d+$/.test(text) || !Number.isSafeInteger(Number(text))) {
 		throw new Error(`${fieldName} must be an integer.`);
 	}
 
-	return numberValue;
+	return Number(text);
 };
 
 export const requiredInteger = (value: unknown, fieldName: string): number => {
@@ -47,9 +46,9 @@ export const integerInRange = (
 	maximum: number
 ): number => {
 	const text = optionalText(value);
-	const numberValue = text == null ? defaultValue : Number(text);
+	const numberValue = text == null ? defaultValue : /^-?\d+$/.test(text) ? Number(text) : NaN;
 
-	if (!Number.isInteger(numberValue) || numberValue < minimum || numberValue > maximum) {
+	if (!Number.isSafeInteger(numberValue) || numberValue < minimum || numberValue > maximum) {
 		throw new Error(`${fieldName} must be an integer between ${minimum} and ${maximum}.`);
 	}
 
@@ -57,7 +56,7 @@ export const integerInRange = (
 };
 
 export const optionalBoolean = (value: unknown, defaultValue: boolean): boolean => {
-	const text = optionalText(value);
+	const text = optionalText(value)?.toLowerCase();
 
 	if (text == null) {
 		return defaultValue;

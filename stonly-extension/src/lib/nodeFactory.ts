@@ -1,8 +1,8 @@
 import { createNodeDescriptor, INodeFunctionBaseParams } from "@cognigy/extension-tools";
 import { connectionField, STONLY_COLOR } from "./nodeFields";
-import { storageFields, storageSection, storeResult } from "./storage";
+import { prepareResult, storageFields, storageSection, storeResult, validateStorage } from "./storage";
 import { IStorageConfig, IStonlyConnection } from "./types";
-import { serializeStonlyError, IStonlyRequestOptions, stonlyRequest } from "./stonlyClient";
+import { createDeadline, IStonlyRequestOptions, serializeStonlyError, stonlyRequest } from "./stonlyClient";
 
 interface IStonlyNodeConfig extends IStorageConfig {
 	connection: IStonlyConnection;
@@ -21,7 +21,9 @@ interface IStonlyRequestNodeDefinition {
 	fields?: any[];
 	sections?: any[];
 	form?: any[];
-	buildRequest: (config: IStonlyNodeConfig) => IStonlyRequestOptions | Promise<IStonlyRequestOptions>;
+	buildRequest: (config: IStonlyNodeConfig) => IStonlyRequestOptions;
+	/** Validates the response shape; throws when the body is not the documented result. */
+	parseResponse: (data: unknown) => unknown;
 }
 
 const formFromFields = (fields: any[]): any[] => fields.map((field: any) => ({
@@ -29,6 +31,7 @@ const formFromFields = (fields: any[]): any[] => fields.map((field: any) => ({
 	key: field.key
 }));
 
+/** Standard Stonly request node: connection field, storage section, structured error storage. */
 export const createStonlyRequestNode = (definition: IStonlyRequestNodeDefinition): any => {
 	const fields = [
 		connectionField,
@@ -60,16 +63,20 @@ export const createStonlyRequestNode = (definition: IStonlyRequestNodeDefinition
 			color: STONLY_COLOR
 		},
 		function: async ({ cognigy, config }: IStonlyRequestNodeParams) => {
-			const { api } = cognigy;
+			validateStorage(cognigy, config);
+			const deadline = createDeadline();
+			let value: unknown;
 
 			try {
-				const request = await definition.buildRequest(config);
-				const result = await stonlyRequest(config.connection, request);
+				const request = definition.buildRequest(config);
+				const data = await stonlyRequest(config.connection, { ...request, deadline });
 
-				storeResult(api, config, result);
+				value = prepareResult(definition.parseResponse(data));
 			} catch (error) {
-				storeResult(api, config, serializeStonlyError(error));
+				value = serializeStonlyError(error);
 			}
+
+			storeResult(cognigy, config, value);
 		}
 	});
 };

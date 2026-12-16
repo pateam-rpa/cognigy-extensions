@@ -1,43 +1,55 @@
 import { createKnowledgeConnector, IKnowledge } from "@cognigy/extension-tools";
 
 import { resolveGuideLanguage } from "../lib/language";
-import { buildStepChunks, getTextualSteps, IStepChunk } from "../lib/steps";
-import { exportGuide, listGuidesInFolder } from "../lib/stonlyClient";
+import { buildStepChunks, IStepChunk } from "../lib/steps";
+import { exportGuide, listGuidesInFolder, normalizeRegion, serializeStonlyError } from "../lib/stonlyClient";
 import { capJsonArray, hashContent, stripEmoji } from "../lib/text";
 import { IStonlyConnection, IStonlyExportedStep, IStonlyGuideItem, StonlyGuideVisibility } from "../lib/types";
 import { integerInRange, optionalBoolean, optionalInteger, optionalText, requiredInteger, requiredText } from "../lib/validation";
 
 const DEFAULT_SOURCE_PREFIX = "Stonly";
+const ANY_GUIDE_STATUS = "any";
 const DEFAULT_MAX_GUIDES = 50;
-// Found via real production failures (0.5.6-0.5.8): Cognigy's actual Knowledge
-// Chunk text limit is 2000 characters, not the 3500 this default used to be.
-// Every chunk that failed with the generic "Error while creating chunk"
-// message was between 2000 and 3500 chars - comfortably under the old
-// default's cap, which is exactly why they were being produced at all. This
-// was confirmed directly by the user, not documented anywhere by Cognigy.
-const DEFAULT_MAX_CHUNK_CHARACTERS = 2000;
 const MIN_MAX_GUIDES = 1;
 const MAX_MAX_GUIDES = 500;
+// Cognigy rejects chunks over 2000 characters with a generic error. The limit is not
+// documented; it was established from failed production imports. Do not raise it.
+const DEFAULT_MAX_CHUNK_CHARACTERS = 2000;
 const MIN_CHUNK_CHARACTERS = 500;
-// Capped at the confirmed real limit rather than the old 12000 - letting this
-// field go higher than 2000 just re-creates the same silent failure mode for
-// anyone who raises it without knowing why the default changed.
 const MAX_CHUNK_CHARACTERS = 2000;
-// Same discovered limit reused defensively for metadata JSON fields
-// (outgoingChoices/incomingChoices/relatedGuideIds) - a step with many
-// branches produced a 3294-char outgoingChoices value that Cognigy rejected.
-// Undocumented whether metadata values share the exact same limit as chunk
-// text, but capping here is a safe trade: a guide with an unusually branchy
-// step loses its least-important/last-listed choices rather than failing to
-// sync at all.
+// Oversized metadata fails the same way, for example on a step with dozens of choices.
 const MAX_METADATA_JSON_LENGTH = 2000;
 const LIST_PAGE_SIZE = 100;
+const MAX_REPORTED_FAILURES = 20;
+const MAX_FAILURE_LENGTH = 1500;
+/** Part of every content hash. Increase it when the generated chunks change for the same guide. */
+const TRANSFORMATION_VERSION = 1;
 
 interface ICandidateGuide {
 	guide: IStonlyGuideItem;
+	guideName: string;
 	folderName: string;
 	visibility: StonlyGuideVisibility;
 	resolvedLanguage: string | undefined;
+}
+
+interface IListGuidesOptions {
+	folderId: number;
+	teamId?: number;
+	recursive: boolean;
+	guideStatus?: string;
+	maxGuides: number;
+	excludeGuideIds: Set<string>;
+}
+
+interface IListGuidesResult {
+	guides: IStonlyGuideItem[];
+	truncated: boolean;
+}
+
+interface IKnowledgeChunk {
+	text: string;
+	data: Record<string, string | number | boolean>;
 }
 
 const fields = [
@@ -103,7 +115,8 @@ const fields = [
 				},
 				{
 					label: "Any",
-					value: ""
+					// The Add Knowledge page goes blank when an option has an empty value.
+					value: ANY_GUIDE_STATUS
 				}
 			]
 		},
@@ -214,43 +227,25 @@ const uniqueTags = (value: unknown): string[] => {
 	return tags;
 };
 
-const buildScopePrefix = (sourcePrefix: string, folderId: number): string => `${sourcePrefix} [folder ${folderId}]: `;
+/**
+ * Identifies the region, team and folder this connector owns. Filters are deliberately left
+ * out, so changing one (or the exclusion list) updates the same sources.
+ */
+export const buildScopeKey = (region: unknown, teamId: number | undefined, folderId: number): string => {
+	const digest = hashContent(JSON.stringify([normalizeRegion(region), teamId ?? null, folderId])).slice(0, 16);
+	return `stonly:knowledge:v1:${digest}:guide:`;
+};
 
 const buildSourceName = (sourcePrefix: string, folderId: number, candidate: ICandidateGuide): string => {
-	const guideName = stripEmoji(candidate.guide.entityName || candidate.guide.entityId);
-	const folderName = stripEmoji(candidate.folderName);
-	return `${buildScopePrefix(sourcePrefix, folderId)}${folderName}/${guideName}`;
+	return `${sourcePrefix} [folder ${folderId}]: ${candidate.folderName}/${candidate.guideName}`;
 };
 
 const buildSourceDescription = (candidate: ICandidateGuide): string => {
-	const guideName = candidate.guide.entityName || candidate.guide.entityId || "guide";
-	const safeName = guideName
+	const safeName = candidate.guideName
 		.replace(/[^A-Za-z0-9]+/g, " ")
-		.replace(/\s+/g, " ")
 		.trim();
 
-	return safeName
-		? `Stonly guide ${safeName}`
-		: "Stonly guide";
-};
-
-const isSourceInCurrentScope = (
-	source: IKnowledge.KnowledgeSource,
-	sourcePrefix: string,
-	folderId: number
-): boolean => {
-	const sourceName = source.name || "";
-	return sourceName.startsWith(buildScopePrefix(sourcePrefix, folderId));
-};
-
-const getContentHash = (steps: IStonlyExportedStep[]): string => {
-	const textualSteps = getTextualSteps(steps).map(step => ({
-		content: step.content,
-		id: step.id,
-		title: step.title
-	}));
-
-	return hashContent(JSON.stringify(textualSteps));
+	return safeName ? `Stonly guide ${safeName}` : "Stonly guide";
 };
 
 const buildMetadata = (
@@ -261,8 +256,8 @@ const buildMetadata = (
 	const metadata: Record<string, string | number | boolean> = {
 		chunkIndex,
 		contentId: candidate.guide.entityId,
-		folderName: stripEmoji(candidate.folderName),
-		guideName: stripEmoji(candidate.guide.entityName || candidate.guide.entityId),
+		folderName: candidate.folderName,
+		guideName: candidate.guideName,
 		source: "stonly",
 		stepChunkIndex: stepChunk.stepChunkIndex,
 		stepId: stepChunk.stepId,
@@ -320,58 +315,157 @@ const buildMetadata = (
 	return metadata;
 };
 
-const listAllGuides = async (
+/**
+ * Reads pages until the list ends or one guide past the cap proves that more exist.
+ * Excluded guides are dropped before the cap applies, so they never use up the budget.
+ */
+export const listAllGuides = async (
 	connection: IStonlyConnection,
-	folderId: number,
-	teamId: number | undefined,
-	recursive: boolean,
-	guideStatus: string | undefined,
-	maxGuides: number,
-	excludeGuideIds: Set<string>
-): Promise<IStonlyGuideItem[]> => {
+	options: IListGuidesOptions
+): Promise<IListGuidesResult> => {
 	const guides: IStonlyGuideItem[] = [];
+	const seen = new Set<string>();
 	let page = 0;
 	let existsNext = true;
 
-	while (existsNext && guides.length < maxGuides) {
+	while (existsNext && guides.length <= options.maxGuides) {
 		const response = await listGuidesInFolder(connection, {
-			folderId,
-			guideStatus: guideStatus || undefined,
+			folderId: options.folderId,
+			guideStatus: options.guideStatus,
 			limit: LIST_PAGE_SIZE,
 			page,
-			recursive,
-			teamId
+			recursive: options.recursive,
+			teamId: options.teamId
 		});
 
-		// Filtered out here, before the maxGuides cap is applied, so an excluded
-		// guide (e.g. an oversized one someone wants to skip) doesn't eat into
-		// the budget of guides actually imported.
-		const items = (response.items || []).filter(item => !excludeGuideIds.has(item.entityId));
+		if (response.items.length > LIST_PAGE_SIZE || (response.existsNext && response.items.length === 0)) {
+			throw new Error("Invalid Stonly guide list page.");
+		}
 
-		guides.push(...items);
-		existsNext = !!response.existsNext;
+		for (const guide of response.items) {
+			if (seen.has(guide.entityId)) {
+				throw new Error("Stonly returned the same guide twice while listing the folder.");
+			}
+			seen.add(guide.entityId);
+
+			if (!options.excludeGuideIds.has(guide.entityId)) {
+				guides.push(guide);
+			}
+		}
+
+		existsNext = response.existsNext;
 		page += 1;
 	}
 
-	return guides.length > maxGuides ? guides.slice(0, maxGuides) : guides;
+	return {
+		guides: guides.slice(0, options.maxGuides),
+		truncated: guides.length > options.maxGuides
+	};
 };
 
+const errorMessage = (error: unknown): string => {
+	const { message, status } = serializeStonlyError(error).error;
+	return `${message}${status ? ` (HTTP ${status})` : ""}`;
+};
+
+/** Cognigy's chunk error does not say what is wrong, so add the sizes needed to diagnose it. */
+const describeChunk = (stepChunk: IStepChunk, chunk: IKnowledgeChunk, index: number, total: number): string => {
+	const metadataSizes = Object.entries(chunk.data)
+		.map(([key, value]) => `${key}=${String(value).length}`)
+		.join(", ");
+
+	return `Step: '${(stepChunk.stepTitle || "(untitled)").slice(0, 100)}' (stepId: ${stepChunk.stepId}, chunk ${index + 1} of ${total}). ` +
+		`Text length: ${chunk.text.length} chars. Metadata field lengths: ${metadataSizes}.`;
+};
+
+/** Creates or updates one source. Unchanged guides are left alone. */
+const syncGuide = async (
+	api: IKnowledge.KnowledgeApi,
+	source: { externalIdentifier: string; name: string; description: string; tags: string[] },
+	stepChunks: IStepChunk[],
+	chunks: IKnowledgeChunk[]
+): Promise<void> => {
+	const contentHashOrTimestamp = hashContent(JSON.stringify({
+		version: TRANSFORMATION_VERSION,
+		name: source.name,
+		description: source.description,
+		tags: source.tags,
+		chunks
+	}));
+	let result: { knowledgeSourceId: string } | null;
+
+	try {
+		result = await api.upsertKnowledgeSource({
+			...source,
+			chunkCount: chunks.length,
+			contentHashOrTimestamp
+		});
+	} catch (error) {
+		throw new Error(`Failed to save the Knowledge Source: ${errorMessage(error)}`);
+	}
+
+	if (result === null) {
+		return;
+	}
+
+	const knowledgeSourceId = optionalText(result?.knowledgeSourceId);
+	if (!knowledgeSourceId) {
+		throw new Error("Cognigy did not return a Knowledge Source ID.");
+	}
+
+	for (let index = 0; index < chunks.length; index += 1) {
+		try {
+			await api.createKnowledgeChunk({
+				knowledgeSourceId,
+				...chunks[index]
+			});
+		} catch (error) {
+			const details = `${errorMessage(error)} ${describeChunk(stepChunks[index], chunks[index], index, chunks.length)}`;
+
+			// The content hash is already stored, so an incomplete source would look unchanged
+			// on the next run. Remove it to force a full retry.
+			try {
+				await api.deleteKnowledgeSource({ knowledgeSourceId });
+			} catch (deleteError) {
+				throw new Error(`${details} The incomplete source could not be removed, delete it manually: ${errorMessage(deleteError)}`);
+			}
+			throw new Error(`${details} The incomplete source was removed and is retried on the next run.`);
+		}
+	}
+};
+
+/**
+ * Deletes sources of this exact scope only. Excluded guides always go, because the user named
+ * them. Other guides go only when a complete listing proves that they left the folder.
+ */
 export const deleteStaleSources = async (
 	api: IKnowledge.KnowledgeApi,
 	sources: IKnowledge.KnowledgeSource[],
-	seenExternalIdentifiers: Set<string>,
-	sourcePrefix: string,
-	folderId: number
-): Promise<void> => {
-	for (const source of sources) {
-		const externalIdentifier = source.externalIdentifier || source.name;
+	scopeKey: string,
+	retainedGuideIds: Set<string>,
+	excludeGuideIds: Set<string>,
+	listingComplete: boolean
+): Promise<string[]> => {
+	const failures: string[] = [];
 
-		if (isSourceInCurrentScope(source, sourcePrefix, folderId) && !seenExternalIdentifiers.has(externalIdentifier)) {
-			await api.deleteKnowledgeSource({
-				knowledgeSourceId: source.knowledgeSourceId
-			});
+	for (const source of sources) {
+		const externalIdentifier = source.externalIdentifier || "";
+		const guideId = externalIdentifier.slice(scopeKey.length);
+
+		if (!externalIdentifier.startsWith(scopeKey) || !guideId) {
+			continue;
+		}
+
+		if (excludeGuideIds.has(guideId) || (listingComplete && !retainedGuideIds.has(guideId))) {
+			try {
+				await api.deleteKnowledgeSource({ knowledgeSourceId: source.knowledgeSourceId });
+			} catch (error) {
+				failures.push(`Removing the source of guide ${guideId}: ${errorMessage(error)}`);
+			}
 		}
 	}
+
+	return failures;
 };
 
 export const stonlyKnowledgeConnector = createKnowledgeConnector({
@@ -386,7 +480,8 @@ export const stonlyKnowledgeConnector = createKnowledgeConnector({
 		const visibility: StonlyGuideVisibility = optionalBoolean(config.internal, true) ? "internal" : "public";
 		const teamId = optionalInteger(config.teamId, "Team ID");
 		const recursive = optionalBoolean(config.recursive, true);
-		const guideStatus = optionalText(config.guideStatus);
+		const selectedStatus = optionalText(config.guideStatus);
+		const guideStatus = selectedStatus === ANY_GUIDE_STATUS ? undefined : selectedStatus;
 		const language = optionalText(config.language);
 		const version = optionalText(config.version) || "last_published_version";
 		const maxGuides = integerInRange(config.maxGuides, "Maximum Guides", DEFAULT_MAX_GUIDES, MIN_MAX_GUIDES, MAX_MAX_GUIDES);
@@ -399,140 +494,78 @@ export const stonlyKnowledgeConnector = createKnowledgeConnector({
 		);
 		const tags = uniqueTags(config.tags);
 		const excludeGuideIds = parseExcludeGuideIds(config.excludeGuideIds);
-		const seenExternalIdentifiers = new Set<string>();
-		const guides = await listAllGuides(connection, folderId, teamId, recursive, guideStatus, maxGuides, excludeGuideIds);
+		const scopeKey = buildScopeKey(connection?.region, teamId, folderId);
+		let listing: IListGuidesResult;
+
+		try {
+			listing = await listAllGuides(connection, { folderId, teamId, recursive, guideStatus, maxGuides, excludeGuideIds });
+		} catch (error) {
+			throw new Error(`Failed to list guides in Stonly folder ${folderId}: ${errorMessage(error)}`);
+		}
+
+		// A listed guide still exists in Stonly, so its source is kept even when its import fails.
+		const retainedGuideIds = new Set(listing.guides.map(guide => guide.entityId));
 		const failures: string[] = [];
 
-		// A failure on one guide used to throw immediately and abort the whole
-		// run - every guide after the failing one (in Stonly's listing order)
-		// would silently never even be attempted, which looks like the sync is
-		// "stuck" on one guide even though most of the folder is fine. Each
-		// guide is now isolated: a failure is recorded and the loop continues,
-		// so the rest of the folder still syncs. All failures are still
-		// reported together at the end (as a single thrown error), so the run
-		// is visibly marked as having had problems and the diagnostics aren't
-		// lost - they're just no longer blocking.
-		for (const guide of guides) {
-			const externalIdentifier = guide.entityId;
+		// One failing guide must not block the rest of the folder. All failures are reported at the end.
+		for (const guide of listing.guides) {
+			const candidate: ICandidateGuide = {
+				folderName: stripEmoji(guide.entityFolder?.name || "") || "Root",
+				guide,
+				guideName: stripEmoji(guide.entityName || "") || guide.entityId,
+				resolvedLanguage: resolveGuideLanguage(language, guide.entityLanguages),
+				visibility
+			};
 
 			try {
-				const resolvedLanguage = resolveGuideLanguage(language, guide.entityLanguages);
 				let steps: IStonlyExportedStep[];
 
 				try {
 					steps = await exportGuide(connection, {
-						contentId: externalIdentifier,
-						language: resolvedLanguage,
+						contentId: guide.entityId,
+						language: candidate.resolvedLanguage,
 						purpose: "EXPORT",
 						teamId,
 						version
 					});
 				} catch (error) {
-					// Add per-guide language diagnostics to whatever stonlyClient
-					// already wrapped the error with, so a recurrence of the
-					// "Language not found" 404 (or any other export failure) shows
-					// exactly what was requested, what was actually sent, and what
-					// Stonly told us was available for this specific guide - without
-					// needing another round trip to ask.
-					const languageContext = `Requested language: '${language || "(none)"}'. ` +
-						`Resolved language sent: '${resolvedLanguage || "(omitted)"}'. ` +
-						`Guide's entityLanguages: ${JSON.stringify(guide.entityLanguages || [])}.`;
-
-					if (error instanceof Error) {
-						error.message = `${error.message} ${languageContext}`;
-					}
-
-					throw error;
+					throw new Error(`${errorMessage(error)} Requested language: '${language || "(none)"}'. ` +
+						`Resolved language sent: '${candidate.resolvedLanguage || "(omitted)"}'. ` +
+						`Guide languages: ${(guide.entityLanguages || []).join(", ").slice(0, 200) || "(unknown)"}.`);
 				}
-
-				const candidate: ICandidateGuide = {
-					folderName: (guide.entityFolder && guide.entityFolder.name) || "Root",
-					guide,
-					resolvedLanguage,
-					visibility
-				};
 
 				const stepChunks = buildStepChunks(steps, maxChunkCharacters);
 
 				if (stepChunks.length === 0) {
+					retainedGuideIds.delete(guide.entityId);
 					continue;
 				}
 
-				seenExternalIdentifiers.add(externalIdentifier);
-
-				const source = await api.upsertKnowledgeSource({
-					chunkCount: stepChunks.length,
-					contentHashOrTimestamp: getContentHash(steps),
-					description: buildSourceDescription(candidate),
-					externalIdentifier,
+				await syncGuide(api, {
+					externalIdentifier: `${scopeKey}${guide.entityId}`,
 					name: buildSourceName(sourcePrefix, folderId, candidate),
+					description: buildSourceDescription(candidate),
 					tags
-				});
-
-				if (source === null) {
-					continue;
-				}
-
-				for (let index = 0; index < stepChunks.length; index += 1) {
-					const chunkMetadata = buildMetadata(candidate, index, stepChunks[index]);
-					const chunkText = stepChunks[index].text;
-
-					try {
-						await api.createKnowledgeChunk({
-							data: chunkMetadata,
-							knowledgeSourceId: source.knowledgeSourceId,
-							text: chunkText
-						});
-					} catch (error) {
-						// Cognigy's own "Error while creating chunk in source with id ..."
-						// carries no detail about why - it could be chunk text length,
-						// an oversized metadata field (e.g. a guide with many
-						// outgoingChoices/relatedGuides serialized to JSON), or something
-						// else entirely. Append concrete sizes so a failure is
-						// self-diagnosing instead of requiring the guide to be re-fetched
-						// and re-inspected by hand.
-						const metadataFieldSizes = Object.entries(chunkMetadata)
-							.map(([key, value]) => `${key}=${typeof value === "string" ? value.length : String(value).length}`)
-							.join(", ");
-						const chunkContext = `Guide: '${candidate.guide.entityName || candidate.guide.entityId}' (contentId: ${externalIdentifier}). ` +
-							`Step: '${stepChunks[index].stepTitle || "(untitled)"}' (stepId: ${stepChunks[index].stepId}, chunk ${index + 1} of ${stepChunks.length}). ` +
-							`Text length: ${chunkText.length} chars (maxChunkCharacters: ${maxChunkCharacters}). ` +
-							`Metadata field lengths: ${metadataFieldSizes}.`;
-
-						if (error instanceof Error) {
-							error.message = `${error.message} ${chunkContext}`;
-						}
-
-						throw error;
-					}
-				}
-
-				// A best-effort cleanup safety net: if this guide's source got
-				// created above but a LATER guide in this same run throws and this
-				// whole function re-throws at the end, that is fine - Cognigy's own
-				// upsert/create calls are not rolled back by this extension, so a
-				// successfully-synced guide stays synced regardless of what happens
-				// to guides processed after it. Nothing to do here; this comment
-				// exists to make that behavior explicit rather than assumed.
+				}, stepChunks, stepChunks.map((stepChunk, index) => ({
+					text: stepChunk.text,
+					data: buildMetadata(candidate, index, stepChunk)
+				})));
 			} catch (error) {
-				// Isolate the failure to this guide: keep it out of
-				// seenExternalIdentifiers removed (it's already added above, before
-				// chunk creation, so a transient failure doesn't make deleteStaleSources
-				// remove a source that still legitimately exists in Stonly), record the
-				// diagnostic message, and move on to the next guide instead of
-				// aborting the whole run.
-				const guideLabel = guide.entityName || guide.entityId;
-				const message = error instanceof Error ? error.message : String(error);
-				failures.push(`'${guideLabel}' (contentId: ${externalIdentifier}): ${message}`);
+				// Provider and Cognigy errors were already redacted where they were caught.
+				const message = error instanceof Error ? error.message : errorMessage(error);
+				failures.push(`'${candidate.guideName.slice(0, 100)}' (contentId: ${guide.entityId}): ${message}`);
 			}
 		}
 
-		await deleteStaleSources(api, sources, seenExternalIdentifiers, sourcePrefix, folderId);
+		failures.push(...await deleteStaleSources(api, sources, scopeKey, retainedGuideIds, excludeGuideIds, !listing.truncated));
 
 		if (failures.length > 0) {
+			const reported = failures.slice(0, MAX_REPORTED_FAILURES).map(failure => failure.slice(0, MAX_FAILURE_LENGTH));
+			const omitted = failures.length - reported.length;
+
 			throw new Error(
-				`${failures.length} of ${guides.length} guide(s) in folder ${folderId} failed to sync ` +
-				`(other guides in this folder still synced successfully): ${failures.join(" | ")}`
+				`${failures.length} problem(s) while syncing ${listing.guides.length} guide(s) in Stonly folder ${folderId}. ` +
+				`Guides not named here were processed normally. ${reported.join(" | ")}${omitted > 0 ? ` | and ${omitted} more` : ""}`
 			);
 		}
 	}

@@ -1,111 +1,213 @@
-import axios, { AxiosRequestConfig, Method } from "axios";
-import { INormalizedStonlyConnection, IStonlyConnection, IStonlyErrorBody } from "./types";
-import { optionalText, requiredText } from "./validation";
+import axios from "axios";
+import {
+	INormalizedStonlyConnection,
+	IStonlyConnection,
+	IStonlyExportedStep,
+	IStonlyGuideItem,
+	IStonlyGuideListResponse
+} from "./types";
+import { integerInRange, optionalText, requiredText } from "./validation";
+
+/**
+ * Shared Stonly Public API client (https://public.stonly.com/api/v3/meta/spec).
+ *
+ * Auth: Basic auth. Stonly ignores the username; the password is the private API key.
+ * The key is only ever sent to the two region hosts below.
+ */
 
 const DEFAULT_REGION = "eu";
+const REGION_BASE_URLS = new Map([
+	["eu", "https://public.stonly.com/api/v3"],
+	["us", "https://public.us.stonly.com/api/v3"]
+]);
 const DEFAULT_REQUEST_TIMEOUT_MS = 8000;
 const MIN_REQUEST_TIMEOUT_MS = 1000;
 const MAX_REQUEST_TIMEOUT_MS = 15000;
+const NODE_BUDGET_MS = 18000;
+const WORKFLOW_MAX_BYTES = 8 * 1024 * 1024;
+const KNOWLEDGE_MAX_BYTES = 32 * 1024 * 1024;
 
-const REGION_BASE_URLS: Record<string, string> = {
-	eu: "https://public.stonly.com/api/v3",
-	us: "https://public.us.stonly.com/api/v3"
-};
-
+/** This extension only reads from Stonly. */
 export interface IStonlyRequestOptions {
-	method: Method;
 	path: string;
 	params?: Record<string, unknown>;
-	data?: unknown;
-	headers?: Record<string, string>;
+	deadline?: number;
+	maxContentLength?: number;
 }
 
-const normalizeBaseUrl = (value: string | undefined, fallback: string): string => {
-	const baseUrl = value && value.trim() ? value.trim() : fallback;
-	return baseUrl.replace(/\/+$/, "");
+const isRecord = (value: unknown): value is Record<string, unknown> => {
+	return !!value && typeof value === "object" && !Array.isArray(value);
 };
 
-const ensureLeadingSlash = (value: string): string => value.startsWith("/") ? value : `/${value}`;
+const stringField = (value: unknown): string | undefined => typeof value === "string" && value ? value : undefined;
+
+/** One absolute deadline per workflow node. */
+export const createDeadline = (): number => Date.now() + NODE_BUDGET_MS;
+
+export const requestBudget = (deadline: number, timeoutMs: number): { timeout: number; signal: AbortSignal } => {
+	const timeout = Math.min(timeoutMs, deadline - Date.now());
+	if (!Number.isSafeInteger(timeout) || timeout < MIN_REQUEST_TIMEOUT_MS) {
+		throw new Error("Insufficient time remaining for another Stonly request.");
+	}
+	return { timeout, signal: AbortSignal.timeout(timeout) };
+};
 
 export const normalizeRegion = (value: unknown): string => {
 	const region = (optionalText(value) || DEFAULT_REGION).toLowerCase();
 
-	if (!REGION_BASE_URLS[region]) {
-		throw new Error(`Stonly Region must be one of: ${Object.keys(REGION_BASE_URLS).join(", ")}.`);
+	if (!REGION_BASE_URLS.has(region)) {
+		throw new Error(`Stonly Region must be one of: ${[...REGION_BASE_URLS.keys()].join(", ")}.`);
 	}
 
 	return region;
 };
 
-export const getStonlyBaseUrl = (regionValue?: unknown): string => {
-	const region = normalizeRegion(regionValue);
-	return REGION_BASE_URLS[region];
-};
+export const getStonlyBaseUrl = (region?: unknown): string => REGION_BASE_URLS.get(normalizeRegion(region)) as string;
 
 export const normalizeConnection = (connection: IStonlyConnection): INormalizedStonlyConnection => {
-	const region = normalizeRegion(connection && connection.region);
-	const fallbackBaseUrl = REGION_BASE_URLS[region];
-	const timeoutText = optionalText(connection && connection.requestTimeoutMs);
-	const requestTimeoutMs = timeoutText == null ? DEFAULT_REQUEST_TIMEOUT_MS : Number(timeoutText);
-
-	if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < MIN_REQUEST_TIMEOUT_MS || requestTimeoutMs > MAX_REQUEST_TIMEOUT_MS) {
-		throw new Error(`Request Timeout must be an integer between ${MIN_REQUEST_TIMEOUT_MS} and ${MAX_REQUEST_TIMEOUT_MS}.`);
-	}
+	const region = normalizeRegion(connection?.region);
 
 	return {
-		apiKey: requiredText(connection && connection.apiKey, "Stonly API Key"),
+		apiKey: requiredText(connection?.apiKey, "Stonly API Key"),
 		region,
-		baseUrl: normalizeBaseUrl(connection && connection.baseUrl, fallbackBaseUrl),
-		requestTimeoutMs
+		baseUrl: getStonlyBaseUrl(region),
+		requestTimeoutMs: integerInRange(
+			connection?.requestTimeoutMs,
+			"Request Timeout",
+			DEFAULT_REQUEST_TIMEOUT_MS,
+			MIN_REQUEST_TIMEOUT_MS,
+			MAX_REQUEST_TIMEOUT_MS
+		)
 	};
 };
 
-export const stonlyRequest = async <T>(
+/** Sends a GET request and returns the body of a 200 response. */
+export const stonlyRequest = async (
 	connection: IStonlyConnection,
 	options: IStonlyRequestOptions
-): Promise<T> => {
-	const normalizedConnection = normalizeConnection(connection);
+): Promise<unknown> => {
+	const { apiKey, baseUrl, requestTimeoutMs } = normalizeConnection(connection);
 	const headers: Record<string, string> = {
 		Accept: "application/json",
-		...(options.headers || {})
+		Authorization: `Basic ${Buffer.from(`cognigy:${apiKey}`, "utf8").toString("base64")}`,
+		"Cache-Control": "no-cache, no-store, max-age=0",
+		Pragma: "no-cache",
+		Expires: "0"
 	};
+	const budget = requestBudget(options.deadline ?? createDeadline(), requestTimeoutMs);
+	const response = await axios({
+		method: "GET",
+		url: `${baseUrl}${options.path}`,
+		// Isolate each tenant from any ambient Axios defaults.
+		auth: null,
+		params: null,
+		transformRequest: [
+			function (data, outbound) {
+				outbound.clear();
+				outbound.set(headers);
+				this.params = options.params;
+				return data;
+			}
+		],
+		maxContentLength: options.maxContentLength ?? WORKFLOW_MAX_BYTES,
+		maxRedirects: 0,
+		timeout: budget.timeout,
+		signal: budget.signal
+	});
 
-	const request: AxiosRequestConfig = {
-		method: options.method,
-		url: `${normalizedConnection.baseUrl}${ensureLeadingSlash(options.path)}`,
-		params: options.params,
-		data: options.data,
-		headers,
-		auth: {
-			username: "cognigy",
-			password: normalizedConnection.apiKey
-		},
-		timeout: normalizedConnection.requestTimeoutMs
-	};
+	if (response.status !== 200) {
+		throw new Error(`Unexpected Stonly response status ${response.status}.`);
+	}
+	return response.data;
+};
 
-	const response = await axios(request);
-	return response.data as T;
+const isStringArray = (value: unknown): boolean => {
+	return value == null || (Array.isArray(value) && value.every(item => typeof item === "string"));
+};
+
+const isOptionalString = (value: unknown): boolean => value == null || typeof value === "string";
+
+const isGuideItem = (value: unknown): value is IStonlyGuideItem => {
+	return isRecord(value) &&
+		typeof value.entityId === "string" && !!value.entityId && value.entityId.trim() === value.entityId &&
+		isOptionalString(value.entityName) &&
+		isStringArray(value.entityLanguages) &&
+		(value.entityFolder == null || (isRecord(value.entityFolder) && isOptionalString(value.entityFolder.name)));
+};
+
+/** A sign-in page or an error object must never pass for an empty folder. */
+export const parseGuideList = (data: unknown): IStonlyGuideListResponse => {
+	if (!isRecord(data) || !Array.isArray(data.items) || typeof data.existsNext !== "boolean" || !data.items.every(isGuideItem)) {
+		throw new Error("Invalid Stonly guide list response.");
+	}
+	return data as unknown as IStonlyGuideListResponse;
+};
+
+const isExportedStep = (value: unknown): value is IStonlyExportedStep => {
+	return isRecord(value) &&
+		Number.isSafeInteger(value.id) &&
+		typeof value.type === "string" &&
+		isOptionalString(value.title) &&
+		(value.type !== "regular" || isOptionalString(value.content)) &&
+		isStringArray(value.tags) &&
+		(value.nextSteps == null || (Array.isArray(value.nextSteps) && value.nextSteps.every(isRecord)));
+};
+
+export const parseGuideExport = (data: unknown): IStonlyExportedStep[] => {
+	if (!Array.isArray(data) || !data.every(isExportedStep)) {
+		throw new Error("Invalid Stonly guide export response.");
+	}
+	return data;
+};
+
+export const listGuidesInFolder = async (
+	connection: IStonlyConnection,
+	params: Record<string, unknown>
+): Promise<IStonlyGuideListResponse> => parseGuideList(await stonlyRequest(connection, {
+	path: "/folder/guide",
+	params,
+	maxContentLength: KNOWLEDGE_MAX_BYTES
+}));
+
+export const exportGuide = async (
+	connection: IStonlyConnection,
+	params: Record<string, unknown>
+): Promise<IStonlyExportedStep[]> => parseGuideExport(await stonlyRequest(connection, {
+	path: "/guide/export",
+	params,
+	maxContentLength: KNOWLEDGE_MAX_BYTES
+}));
+
+// Persist only bounded, human-readable fields. Never copy raw HTTP bodies, headers or URLs.
+const safeMessage = (value: string): string => {
+	if (/<(?:!doctype|html|head|body|form)\b/i.test(value)) {
+		return "Unexpected HTML response from upstream service.";
+	}
+	return value.slice(0, 500)
+		.replace(/https?:\/\/\S+/gi, "[URL]")
+		.replace(/\b(?:basic|bearer)\s+\S+/gi, "[redacted]")
+		.replace(/\b(?:authorization|cookie|access[_-]?token|refresh[_-]?token|token|password|secret|api[-_]?key)\b["']?\s*[:=][\s\S]*/gi, "[redacted]");
 };
 
 export const serializeStonlyError = (error: any): { error: Record<string, unknown> } => {
-	const response = error && error.response;
-	const data = response && response.data as IStonlyErrorBody;
-	const body = data || {};
+	const response = error?.response;
+	const upstreamMessage = isRecord(response?.data) ? stringField(response.data.message) : undefined;
+	const timedOut = ["ECONNABORTED", "ETIMEDOUT", "ERR_CANCELED"].includes(error?.code);
 	const errorBody: Record<string, unknown> = {
-		message: body.message || error.message || "Stonly request failed."
+		message: safeMessage(
+			upstreamMessage ||
+			(timedOut ? "Stonly request timed out." : undefined) ||
+			stringField(error?.message) ||
+			stringField(error) ||
+			"Stonly request failed."
+		)
 	};
 
-	if (response && response.status) {
+	if (Number.isInteger(response?.status)) {
 		errorBody.status = response.status;
-	} else if (body.status) {
-		errorBody.status = body.status;
 	}
 
 	return {
 		error: errorBody
 	};
-};
-
-export const isStonlyHttpStatus = (error: any, status: number): boolean => {
-	return !!(error && error.response && error.response.status === status);
 };

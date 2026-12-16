@@ -1,6 +1,7 @@
 import { textField, booleanSelectField, selectField } from "../../lib/nodeFields";
 import { createStonlyRequestNode } from "../../lib/nodeFactory";
 import { buildQueryParams, optionalBooleanParam } from "../../lib/query";
+import { parseGuideList } from "../../lib/stonlyClient";
 import { optionalCommaListParam } from "../../lib/json";
 import { integerInRange, optionalInteger, optionalText, requiredInteger } from "../../lib/validation";
 
@@ -65,8 +66,8 @@ export const listGuidesInFolderNode = createStonlyRequestNode({
 		{ type: "section", key: "advanced" },
 		{ type: "section", key: "storage" }
 	],
+	parseResponse: parseGuideList,
 	buildRequest: (config) => ({
-		method: "GET",
 		path: "/folder/guide",
 		params: buildQueryParams({
 			folderId: requiredInteger(config.folderId, "Folder ID"),

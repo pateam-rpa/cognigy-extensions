@@ -9,7 +9,6 @@ PACKAGES=(
 	"zoho-desk-extension"
 	"sharepoint-knowledge-extension"
 	"stonly-extension"
-	"stonly-knowledge-extension"
 	"topdesk-extension"
 	"zendesk-oauth-extension"
 )

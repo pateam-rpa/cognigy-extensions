@@ -1,6 +1,7 @@
 import { textField, selectField } from "../../lib/nodeFields";
 import { createStonlyRequestNode } from "../../lib/nodeFactory";
 import { buildQueryParams } from "../../lib/query";
+import { parseGuideExport } from "../../lib/stonlyClient";
 import { optionalInteger, optionalText, requiredText } from "../../lib/validation";
 
 export const exportGuideNode = createStonlyRequestNode({
@@ -11,7 +12,7 @@ export const exportGuideNode = createStonlyRequestNode({
 	fields: [
 		textField("contentId", "Content ID", "Unique guide identifier (referred to as contentId in exports), e.g. ioTkq4uNhy.", true),
 		textField("teamId", "Team ID", "ID of the team to manage. Optional if the API key is associated with a single team."),
-		textField("language", "Language", "Language version to export using an ISO code, such as en, en-US, de, fr. If omitted, the default language is used."),
+		textField("language", "Language", "Language version to export using an ISO code, such as en, en-US, de, fr. Set this when Stonly reports \"Language not found\": not every guide has a working default."),
 		selectField("version", "Version", "last_published_version", [
 			{ label: "Last Published Version", value: "last_published_version" },
 			{ label: "Last Saved Version", value: "last_saved_version" },
@@ -53,8 +54,8 @@ export const exportGuideNode = createStonlyRequestNode({
 		{ type: "section", key: "advanced" },
 		{ type: "section", key: "storage" }
 	],
+	parseResponse: parseGuideExport,
 	buildRequest: (config) => ({
-		method: "GET",
 		path: "/guide/export",
 		params: buildQueryParams({
 			contentId: requiredText(config.contentId, "Content ID"),

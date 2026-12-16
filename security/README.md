@@ -11,7 +11,6 @@ The script scans all Cognigy extension packages:
 - `zoho-desk-extension`
 - `sharepoint-knowledge-extension`
 - `stonly-extension`
-- `stonly-knowledge-extension`
 - `topdesk-extension`
 - `zendesk-oauth-extension`
 

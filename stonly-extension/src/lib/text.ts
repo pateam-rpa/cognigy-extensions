@@ -17,40 +17,24 @@ const decodeHtmlEntity = (entity: string): string => {
 			? Number.parseInt(rawValue.slice(1), 16)
 			: Number.parseInt(rawValue, 10);
 
-		if (Number.isFinite(codePoint)) {
+		if (codePoint > 0 && codePoint <= 0x10ffff && !(codePoint >= 0xd800 && codePoint <= 0xdfff)) {
 			return String.fromCodePoint(codePoint);
 		}
+		return "\ufffd";
 	}
 
-	return namedEntities[entity.toLowerCase()] || `&${entity};`;
+	const decoded = namedEntities[entity.toLowerCase()];
+	return typeof decoded === "string" ? decoded : `&${entity};`;
 };
 
 const decodeHtmlEntities = (value: string): string => {
 	return value.replace(/&([a-z]+|#[0-9]+|#x[a-f0-9]+);/gi, (_match: string, entity: string) => decodeHtmlEntity(entity));
 };
 
-// Real production failures: Cognigy's own generic "Error while creating chunk
-// in source with id ..." (no further detail) turned out to correlate, in two
-// independent reported guides, with an emoji somewhere in the payload - once
-// inside the chunk's body text (a step containing "🔋", "💡", "📈", "🚘"), and
-// once inside a metadata string field (a guide named "⚠️ Team updates").
-// These sit in entirely different Unicode ranges (the first four are
-// supplementary-plane pictographs needing surrogate pairs; "⚠" is a
-// BMP "Miscellaneous Symbol" paired with a variation selector), which rules
-// out "surrogate pair" as the mechanism and points at emoji-as-a-category
-// being rejected somewhere in Cognigy's chunk-creation pipeline. Neither
-// Cognigy's connector docs nor its REST API docs document any character
-// restriction here, so this is a defensive workaround, not a documented
-// constraint - stripping emoji is a low-risk trade (they add little to a
-// bot's retrievable knowledge text anyway) against a confirmed, repeatable
-// failure.
-const EMOJI_PATTERN = /\p{Extended_Pictographic}|[‍︎️]/gu;
+/** Emoji add no retrievable knowledge and have been present in chunks that Cognigy rejected. */
+const EMOJI_PATTERN = /\p{Extended_Pictographic}|[\u200d\ufe0e\ufe0f]/gu;
 
 export const stripEmoji = (value: string): string => {
-	if (!value) {
-		return value;
-	}
-
 	return value
 		.replace(EMOJI_PATTERN, "")
 		.replace(/[ \t]{2,}/g, " ")
@@ -58,21 +42,14 @@ export const stripEmoji = (value: string): string => {
 };
 
 export const stripHtml = (value: string): string => {
-	if (!value) {
-		return "";
-	}
-
 	const textWithoutTags = value
-		.replace(/<script[\s\S]*?<\/script>/gi, " ")
-		.replace(/<style[\s\S]*?<\/style>/gi, " ")
-		.replace(/<\/(p|div|li|tr|h[1-6]|section|article|br)>/gi, "\n")
-		.replace(/<[^>]+>/g, " ")
-		.replace(/[ \t]+/g, " ")
-		.replace(/\n[ \t]+/g, "\n")
-		.replace(/\n{3,}/g, "\n\n")
-		.trim();
+		.replace(/<script\b[\s\S]*?(?:<\/script>|$)/gi, " ")
+		.replace(/<style\b[\s\S]*?(?:<\/style>|$)/gi, " ")
+		.replace(/<br\s*\/?>/gi, "\n")
+		.replace(/<\/(p|div|li|tr|h[1-6]|section|article)>/gi, "\n")
+		.replace(/<[a-z!/?][^<>]*>/gi, " ");
 
-	return stripEmoji(decodeHtmlEntities(textWithoutTags));
+	return stripEmoji(normalizePlainText(textWithoutTags));
 };
 
 const hardSplit = (text: string, maxCharacters: number): string[] => {
@@ -84,6 +61,11 @@ const hardSplit = (text: string, maxCharacters: number): string[] => {
 
 		if (splitIndex < Math.floor(maxCharacters * 0.5)) {
 			splitIndex = maxCharacters;
+		}
+
+		// Keep supplementary characters decoded from numeric entities in one chunk.
+		if (splitIndex > 1 && /[\ud800-\udbff]/.test(remaining[splitIndex - 1]) && /[\udc00-\udfff]/.test(remaining[splitIndex])) {
+			splitIndex -= 1;
 		}
 
 		chunks.push(remaining.slice(0, splitIndex).trim());
@@ -137,20 +119,20 @@ export const chunkText = (text: string, maxCharacters: number): string[] => {
 	return chunks;
 };
 
+const normalizePlainText = (value: string): string => {
+	return decodeHtmlEntities(value)
+		.replace(/\r\n?/g, "\n")
+		.replace(/[ \t]+/g, " ")
+		.replace(/\n[ \t]+/g, "\n")
+		.replace(/\n{3,}/g, "\n\n")
+		.trim();
+};
+
 export const hashContent = (value: string): string => {
 	return createHash("sha256").update(value, "utf8").digest("hex");
 };
 
-// Real production failure: a guide with 161 steps had one step branching into
-// dozens of choices, and its serialized outgoingChoices metadata field came
-// out at 3294 characters - well past whatever limit Cognigy enforces on
-// Knowledge Chunk metadata ("data") field values (undocumented, same as the
-// 2000-char chunk text limit found the hard way - assumed to apply here too,
-// defensively, since exceeding it is a confirmed failure mode). Rather than
-// let an unusually branchy step silently fail the whole guide's sync, this
-// drops trailing array entries until the serialized JSON fits, so metadata
-// degrades gracefully (losing the least-important/last-listed choices) rather
-// than blocking the chunk from being created at all.
+/** Drops trailing entries until the JSON fits, because Cognigy rejects chunks with oversized metadata. */
 export const capJsonArray = <T>(items: T[], maxLength: number): { json: string; truncated: boolean } => {
 	let current = items;
 	let json = JSON.stringify(current);

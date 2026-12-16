@@ -51,7 +51,7 @@ const buildIncomingChoiceMap = (steps: IStonlyExportedStep[]): Map<number, IInco
 
 	for (const step of steps) {
 		for (const nextStep of step.nextSteps || []) {
-			if (nextStep.id === undefined) {
+			if (nextStep.id == null) {
 				continue;
 			}
 
@@ -75,7 +75,7 @@ const buildOutgoingChoices = (
 	const outgoing: IOutgoingChoice[] = [];
 
 	for (const nextStep of step.nextSteps || []) {
-		if (nextStep.id === undefined) {
+		if (nextStep.id == null) {
 			continue;
 		}
 
@@ -165,8 +165,4 @@ export const buildStepChunks = (steps: IStonlyExportedStep[], maxChunkCharacters
 	}
 
 	return chunks;
-};
-
-export const getTextualSteps = (steps: IStonlyExportedStep[]): IStonlyExportedStep[] => {
-	return steps.filter(isTextualStep);
 };

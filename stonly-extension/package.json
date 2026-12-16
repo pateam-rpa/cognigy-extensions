@@ -1,28 +1,29 @@
 {
-  "name": "stonly-guide",
-  "version": "0.1.0",
-  "description": "Cognigy extension for Stonly guide and folder content.",
+  "name": "stonly",
+  "version": "1.0.1",
+  "description": "Cognigy extension for Stonly guide workflows and guide Knowledge imports.",
   "main": "build/module.js",
   "scripts": {
     "transpile": "tsc -p .",
     "lint": "eslint src",
+    "test": "node --test scripts/client.test.cjs scripts/knowledge.test.cjs",
     "smoke": "node scripts/smoke.js",
-    "zip": "tar cfz stonly-guide.tar.gz build/* package.json package-lock.json README.md icon.png",
-    "zip:source": "rm -f stonly-guide-source-v${npm_package_version}.zip && zip -r stonly-guide-source-v${npm_package_version}.zip README.md DEVELOPMENT.md icon.png package.json package-lock.json scripts src tsconfig.json eslint.config.cjs",
-    "build": "npm run transpile && npm run lint && npm run smoke && npm run zip"
+    "zip": "tar cfz stonly.tar.gz build/* package.json package-lock.json README.md icon.png",
+    "zip:source": "node scripts/package-source.cjs",
+    "build": "npm run transpile && npm run lint && npm run smoke && npm test && npm run zip"
   },
   "keywords": [
     "cognigy",
     "extension",
     "stonly",
     "guide",
-    "knowledge-base"
+    "knowledge"
   ],
   "author": "PAteam",
   "license": "MIT",
   "dependencies": {
     "@cognigy/extension-tools": "0.17.0",
-    "axios": "^1.7.9"
+    "axios": "^1.22.0"
   },
   "devDependencies": {
     "@types/node": "^18.19.0",
