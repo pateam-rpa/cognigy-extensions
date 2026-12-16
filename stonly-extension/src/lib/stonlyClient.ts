@@ -23,6 +23,8 @@ const REGION_BASE_URLS = new Map([
 const DEFAULT_REQUEST_TIMEOUT_MS = 8000;
 const MIN_REQUEST_TIMEOUT_MS = 1000;
 const MAX_REQUEST_TIMEOUT_MS = 15000;
+// Stonly's web server answers an oversized header with a bare HTML 400 that never mentions the key.
+const MAX_API_KEY_CHARACTERS = 4096;
 const NODE_BUDGET_MS = 18000;
 const WORKFLOW_MAX_BYTES = 8 * 1024 * 1024;
 const KNOWLEDGE_MAX_BYTES = 32 * 1024 * 1024;
@@ -66,9 +68,14 @@ export const getStonlyBaseUrl = (region?: unknown): string => REGION_BASE_URLS.g
 
 export const normalizeConnection = (connection: IStonlyConnection): INormalizedStonlyConnection => {
 	const region = normalizeRegion(connection?.region);
+	const apiKey = requiredText(connection?.apiKey, "Stonly API Key");
+
+	if (apiKey.length > MAX_API_KEY_CHARACTERS) {
+		throw new Error(`The API key in the selected Stonly connection is too long (${apiKey.length} characters). Enter only the key itself.`);
+	}
 
 	return {
-		apiKey: requiredText(connection?.apiKey, "Stonly API Key"),
+		apiKey,
 		region,
 		baseUrl: getStonlyBaseUrl(region),
 		requestTimeoutMs: integerInRange(
@@ -189,9 +196,32 @@ const safeMessage = (value: string): string => {
 		.replace(/\b(?:authorization|cookie|access[_-]?token|refresh[_-]?token|token|password|secret|api[-_]?key)\b["']?\s*[:=][\s\S]*/gi, "[redacted]");
 };
 
+const REASON_FIELDS = ["message", "error", "errors", "detail", "details", "reason", "description"];
+
+/** Stonly does not always use its documented `message` string. Reads known fields only, never the whole body. */
+const upstreamReason = (value: unknown, depth = 0): string | undefined => {
+	if (typeof value === "string") {
+		const text = value.trim();
+		if (text.startsWith("<")) {
+			// Only the title of an HTML error page is useful; the rest may be anything.
+			const title = /<title>([^<]{1,200})<\/title>/i.exec(text)?.[1].trim();
+			return title ? safeMessage(title) : undefined;
+		}
+		return text ? safeMessage(text) : undefined;
+	}
+	if (depth > 3) {
+		return undefined;
+	}
+	const parts = Array.isArray(value)
+		? value.slice(0, 5).map(item => upstreamReason(item, depth + 1))
+		: isRecord(value) ? REASON_FIELDS.map(field => upstreamReason(value[field], depth + 1)) : [];
+
+	return [...new Set(parts.filter(Boolean))].join("; ") || undefined;
+};
+
 export const serializeStonlyError = (error: any): { error: Record<string, unknown> } => {
 	const response = error?.response;
-	const upstreamMessage = isRecord(response?.data) ? stringField(response.data.message) : undefined;
+	const upstreamMessage = upstreamReason(response?.data);
 	const timedOut = ["ECONNABORTED", "ETIMEDOUT", "ERR_CANCELED"].includes(error?.code);
 	const errorBody: Record<string, unknown> = {
 		message: safeMessage(

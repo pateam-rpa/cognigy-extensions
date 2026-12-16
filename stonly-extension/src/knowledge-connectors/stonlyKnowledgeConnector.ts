@@ -500,7 +500,7 @@ export const stonlyKnowledgeConnector = createKnowledgeConnector({
 		try {
 			listing = await listAllGuides(connection, { folderId, teamId, recursive, guideStatus, maxGuides, excludeGuideIds });
 		} catch (error) {
-			throw new Error(`Failed to list guides in Stonly folder ${folderId}: ${errorMessage(error)}`);
+			throw new Error(`Failed to list guides in Stonly folder ${folderId} (Team ID: ${teamId ?? "not set"}): ${errorMessage(error)}`);
 		}
 
 		// A listed guide still exists in Stonly, so its source is kept even when its import fails.

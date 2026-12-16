@@ -100,6 +100,41 @@ test("errors are bounded and omit bodies, URLs, credentials and HTML", () => {
 	assert.equal(message(null), "Stonly request failed.");
 });
 
+test("the reason Stonly gives is kept in every known shape, without secrets or other fields", () => {
+	const message = data => serializeStonlyError({ message: "Request failed", response: { status: 400, data } }).error.message;
+	assert.equal(message("Team is required"), "Team is required");
+	assert.equal(message({ error: "Bad folder", debug: "private" }), "Bad folder");
+	assert.equal(message({ error: { message: "Bad folder", trace: "private" } }), "Bad folder");
+	assert.equal(message({ message: ["One", "Two"] }), "One; Two");
+	assert.equal(message({ message: "Invalid", errors: [{ message: "teamId is missing", path: "private" }] }), "Invalid; teamId is missing");
+	assert.equal(message({ debug: "private" }), "Request failed");
+	assert.equal(message({}), "Request failed");
+	assert.doesNotMatch(message({ error: "token=hidden" }), /hidden/);
+	assert.equal(message({ errors: Array(50).fill(0).map((_item, index) => `${index}${"x".repeat(900)}`) }).length, 500);
+});
+
+test("an HTML error page contributes only its title", () => {
+	const message = data => serializeStonlyError({ message: "Request failed", response: { status: 400, data } }).error.message;
+	assert.equal(
+		message("<html>\r\n<head><title>400 Request Header Or Cookie Too Large</title></head><body>private</body></html>"),
+		"400 Request Header Or Cookie Too Large"
+	);
+	assert.equal(message("<html><head><title></title></head><body>private</body></html>"), "Request failed");
+});
+
+test("an oversized API key is named as the problem and never sent", async () => {
+	const requests = respond({ items: [], existsNext: false });
+	const request = apiKey => stonlyRequest({ ...connection, apiKey }, { path: "/folder/guide" });
+	await assert.rejects(request("k".repeat(4097)), error => {
+		assert.match(error.message, /too long \(4097 characters\)/);
+		assert.doesNotMatch(error.message, /kkk/);
+		return true;
+	});
+	assert.equal(requests.length, 0);
+	await request("k".repeat(4096));
+	assert.equal(requests.length, 1);
+});
+
 test("List Guides sends its filters and stores the result", async () => {
 	const data = { items: [{ entityId: "a" }], itemsCounter: 1, existsNext: false };
 	const requests = respond(data);

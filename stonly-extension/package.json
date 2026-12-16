@@ -1,6 +1,6 @@
 {
   "name": "stonly",
-  "version": "1.0.1",
+  "version": "1.0.3",
   "description": "Cognigy extension for Stonly guide workflows and guide Knowledge imports.",
   "main": "build/module.js",
   "scripts": {

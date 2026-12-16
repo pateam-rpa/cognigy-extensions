@@ -6,6 +6,14 @@ It uses the Stonly Public API `/api/v3` with HTTP Basic Auth. Stonly ignores the
 
 ## Version Log
 
+### 1.0.3 - 2026-12-16
+
+- Reports an API key that is far too long as a connection problem. Stonly's web server rejects it with a general HTTP 400. Errors that arrive as an HTML page now show the page title.
+
+### 1.0.2 - 2026-12-16
+
+- Shows the reason Stonly gives when it rejects a request, also when the reply does not use the documented format. Folder list errors now also show the Team ID used.
+
 ### 1.0.1 - 2026-12-16
 
 - Fixes the blank page when adding the Stonly connector to a Knowledge Store. The `Any` option of `Guide Status` had an empty value, which Cognigy does not accept. It still imports guides of every status.

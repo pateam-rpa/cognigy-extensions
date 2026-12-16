@@ -144,7 +144,7 @@ test("Exclusion | still removed when the run is capped or another guide fails", 
 
 test("Exclusion | nothing is removed when listing fails", async () => {
 	const result = await sync({ pages: [httpError(401, "Unauthorized")], config: { excludeGuideIds: ["huge"] }, sources: [source("huge")] });
-	assert.match(result.error.message, /Failed to list guides in Stonly folder 10: Unauthorized \(HTTP 401\)/);
+	assert.match(result.error.message, /Failed to list guides in Stonly folder 10 \(Team ID: not set\): Unauthorized \(HTTP 401\)/);
 	assert.deepEqual(result.deleted, []);
 });
 
